@@ -76,9 +76,22 @@ _GENERIC_MCP_TOKENS = frozenset(
 """Common JSON structural literals/keys that must never pass as retrieved MCP item IDs."""
 
 
+_SPILL_READER_TOOLS = frozenset({"read_tool_result", "grep_tool_result"})
+"""`ToolOutputLimits` tools that read back a tool return too large to keep in the message history."""
+
+
 def _normalize_url(url: str) -> str:
-    """Strip URL fragment and trailing path slash for tolerant exact-source comparison."""
-    parsed = urlsplit(url)
+    """Strip URL fragment and trailing path slash for tolerant exact-source comparison.
+
+    Parentheses are compared percent-encoded, because that is how `Source.render_markdown` shows
+    URLs to the synthesis model. A URL that can't be parsed is compared as plain text: it is
+    model output, so it must fail to match rather than raise and take the run down.
+    """
+    url = url.replace("(", "%28").replace(")", "%29")
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        return url
     if parsed.scheme and parsed.netloc:
         path = parsed.path.rstrip("/") or "/"
         return urlunsplit((parsed.scheme.lower(), parsed.netloc.lower(), path, parsed.query, ""))
@@ -90,6 +103,17 @@ def _source_key(source: Source) -> tuple[str, str | None, str]:
     identifier = _normalize_url(source.identifier) if source.kind == "web" else source.identifier
     server = None if source.kind == "web" else source.server
     return (source.kind, server, identifier)
+
+
+def _is_error_content(content: Any) -> bool:
+    """Whether a return carries a provider's error payload despite its `outcome`.
+
+    Anthropic's native web fetch reports a page it couldn't load as a return with the default
+    `outcome="success"` whose content is `{"type": "web_fetch_tool_result_error", "error_code": ...}`.
+    """
+    if not isinstance(content, Mapping):
+        return False
+    return bool(content.get("error_code")) or str(content.get("type", "")).endswith("_error")
 
 
 def fetched_urls(
@@ -118,7 +142,11 @@ def fetched_urls(
             if not isinstance(url, str):
                 continue
             tool_return = returns_by_call_id.get(part.tool_call_id)
-            if tool_return is not None and tool_return.outcome == "success":
+            if (
+                tool_return is not None
+                and tool_return.outcome == "success"
+                and not _is_error_content(tool_return.content)
+            ):
                 urls.add(url)
     return urls
 
@@ -139,17 +167,31 @@ def mcp_evidence(messages: list[ModelMessage], tool_to_server: Mapping[str, str]
     `tool_to_server` maps a tool name to the server that provides it, built at startup from each
     server's advertised tool list (see `mcp.py`). A tool the harness doesn't recognize contributes
     no evidence — notably `Researcher()`'s own web tools, which are verified by URL instead.
+
+    The exception is reading back a spilled return. A large return is stored under a handle and
+    only a preview stays in history, so an item ID may reach the model solely through
+    `read_tool_result`/`grep_tool_result`. Those count for the server whose return announced the
+    handle. Their first line is a header that echoes the model's own arguments, so it is dropped:
+    otherwise grepping for an invented ID would verify it.
     """
     if not tool_to_server:
         return {}
 
     server_by_call_id: dict[str, str] = {}
+    handle_by_call_id: dict[str, str] = {}
     for message in messages:
         for part in getattr(message, "parts", []):
-            if isinstance(part, BaseToolCallPart) and part.tool_name in tool_to_server:
+            if not isinstance(part, BaseToolCallPart):
+                continue
+            if part.tool_name in tool_to_server:
                 server_by_call_id[part.tool_call_id] = tool_to_server[part.tool_name]
+            elif part.tool_name in _SPILL_READER_TOOLS:
+                handle = (part.args_as_dict() if part.args else {}).get("handle")
+                if isinstance(handle, str) and handle:
+                    handle_by_call_id[part.tool_call_id] = handle
 
     evidence: dict[str, list[str]] = {}
+    spill_reads: list[tuple[str, str]] = []
     for message in messages:
         for part in getattr(message, "parts", []):
             if not isinstance(part, BaseToolReturnPart) or part.outcome != "success":
@@ -157,6 +199,16 @@ def mcp_evidence(messages: list[ModelMessage], tool_to_server: Mapping[str, str]
             server = server_by_call_id.get(part.tool_call_id)
             if server is not None:
                 evidence.setdefault(server, []).append(_return_text(part.content))
+            elif part.tool_call_id in handle_by_call_id:
+                _header, _, body = _return_text(part.content).partition("\n")
+                spill_reads.append((handle_by_call_id[part.tool_call_id], body))
+
+    for handle, body in spill_reads:
+        marker = f"stored to handle {handle!r}"
+        for chunks in evidence.values():
+            if any(marker in chunk for chunk in chunks):
+                chunks.append(body)
+                break
     return {server: "\n".join(chunks) for server, chunks in evidence.items()}
 
 
@@ -217,8 +269,63 @@ def verify_finding(
     return finding.model_copy(update=updates)
 
 
+_CODE_OR_LINK = re.compile(
+    r"""
+    (?P<code>```.*?```|~~~.*?~~~|`[^`\n]+`)
+    | (?P<image>!?)\[(?P<text>(?:\\.|[^\[\]\\]|\[(?:\\.|[^\[\]\\])*\])*)\]
+      \(\s*<?(?P<target>[^\s()<>]*(?:\([^\s()<>]*\)[^\s()<>]*)*)>?
+      (?:\s+(?:"[^"]*"|'[^']*'))?\s*\)
+    | <(?P<auto>https?://[^\s<>]+)>
+    | (?P<bare>https?://[^\s<>\[\]"'`|]+)
+    """,
+    re.VERBOSE | re.DOTALL | re.IGNORECASE,
+)
+"""Code (left alone), then the three ways Markdown makes a link: inline, `<autolink>`, bare URL."""
+
+
+def _split_bare_url(raw: str) -> tuple[str, str]:
+    """Split sentence punctuation, and an unbalanced closing parenthesis, off a bare URL."""
+    url = raw
+    while url and (url[-1] in ".,;:!?*_" or (url[-1] == ")" and url.count(")") > url.count("("))):
+        url = url[:-1]
+    return url, raw[len(url) :]
+
+
+def _strip_unverified_links(text: str, allowed: Collection[str]) -> tuple[str, list[str]]:
+    """Remove links in report prose whose target isn't in `allowed` (normalized URLs).
+
+    The prose itself is kept: a link becomes its text, and a bare URL becomes inline code, so
+    neither can pass for a citation. Same-page `#anchor` links are not citations and stay.
+    Returns `(text, removed_targets)`.
+    """
+    removed: list[str] = []
+
+    def replace(match: re.Match[str]) -> str:
+        if match["code"] is not None:
+            return match[0]
+        if match["target"] is not None:
+            label = _CODE_OR_LINK.sub(replace, match["text"])
+            target = match["target"]
+            if target.startswith("#") or _normalize_url(target) in allowed:
+                start, end = match.span("text")
+                offset = match.start()
+                return match[0][: start - offset] + label + match[0][end - offset :]
+            removed.append(target)
+            return label
+        url, trailing = (match["auto"], "") if match["auto"] is not None else _split_bare_url(match["bare"])
+        if _normalize_url(url) in allowed:
+            return match[0]
+        removed.append(url)
+        return f"`{url}`{trailing}"
+
+    return _CODE_OR_LINK.sub(replace, text), removed
+
+
 def verify_report(report: ResearchReport, state: ResearchState) -> tuple[ResearchReport, list[str]]:
-    """Drop any report section citation that is not present in the verified `state.findings`.
+    """Drop any report citation that is not present in the verified `state.findings`.
+
+    Covers both places the synthesis model can cite: each section's `sources`, and links written
+    inline in the summary and section bodies.
 
     Returns `(report, dropped_notes)`. If nothing was dropped, returns `(report, [])` untouched.
     """
@@ -228,24 +335,30 @@ def verify_report(report: ResearchReport, state: ResearchState) -> tuple[Researc
         for source in finding.sources
     }
 
+    allowed_urls = {identifier for kind, _server, identifier in allowed if kind == "web"}
+
     dropped: list[Source] = []
     updated_sections = []
-    changed = False
+    summary, removed_links = _strip_unverified_links(report.summary, allowed_urls)
     for section in report.sections:
         kept = [s for s in section.sources if _source_key(s) in allowed]
         section_dropped = [s for s in section.sources if _source_key(s) not in allowed]
-        if section_dropped:
-            changed = True
-            dropped.extend(section_dropped)
-            updated_sections.append(section.model_copy(update={"sources": kept}))
-        else:
-            updated_sections.append(section)
+        content, section_links = _strip_unverified_links(section.content, allowed_urls)
+        dropped.extend(section_dropped)
+        removed_links.extend(section_links)
+        updated_sections.append(section.model_copy(update={"sources": kept, "content": content}))
 
-    if not changed:
+    notes: list[str] = []
+    if dropped:
+        notes.append(
+            "Dropped unverified report citation(s) not present in findings: "
+            + ", ".join(s.label() for s in dropped)
+        )
+    if removed_links:
+        notes.append(
+            "Removed unverified inline link(s) not present in findings: "
+            + ", ".join(f"`{link}`" for link in dict.fromkeys(removed_links))
+        )
+    if not notes:
         return report, []
-
-    notes = [
-        "Dropped unverified report citation(s) not present in findings: "
-        + ", ".join(s.label() for s in dropped)
-    ]
-    return report.model_copy(update={"sections": updated_sections}), notes
+    return report.model_copy(update={"summary": summary, "sections": updated_sections}), notes

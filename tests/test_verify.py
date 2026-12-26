@@ -116,3 +116,97 @@ def test_verify_report_strips_citations_missing_from_findings() -> None:
     verified, notes = verify_report(report, state)
     assert [s.identifier for s in verified.sections[0].sources] == [URL]
     assert len(notes) == 1 and OTHER in notes[0]
+
+
+def test_a_failed_native_fetch_is_not_evidence_despite_its_outcome() -> None:
+    """Anthropic reports a page it couldn't load as `outcome="success"` with an error payload.
+
+    Built through Pydantic AI's own mapping, so this also notices if that shape changes.
+    """
+    from anthropic.types.beta import BetaWebFetchToolResultBlock
+    from pydantic_ai.messages import ModelResponse, NativeToolCallPart
+    from pydantic_ai.models.anthropic._native_tools import map_web_fetch_tool_result_block
+
+    block = BetaWebFetchToolResultBlock.model_validate(
+        {
+            "type": "web_fetch_tool_result",
+            "tool_use_id": "c1",
+            "content": {"type": "web_fetch_tool_result_error", "error_code": "url_not_accessible"},
+        }
+    )
+    call = NativeToolCallPart(tool_name="web_fetch", args={"url": URL}, tool_call_id="c1")
+    history = [ModelResponse(parts=[call, map_web_fetch_tool_result_block(block, "anthropic")])]
+
+    assert fetched_urls(history) == set()
+
+
+def _verify_prose(content: str, *fetched: str, summary: str = "s"):
+    from deep_research.models import ReportSection, ResearchBrief, ResearchReport, ResearchState
+    from deep_research.verify import verify_report
+
+    brief = ResearchBrief(question="Q?", subquestions=["a"], depth_budget=1, breadth_budget=2)
+    state = ResearchState(brief=brief, findings={"a": finding_citing(*(fetched or (URL,)))})
+    report = ResearchReport(
+        question="Q?", summary=summary, sections=[ReportSection(heading="H", content=content)]
+    )
+    verified, notes = verify_report(report, state)
+    return verified, notes
+
+
+@pytest.mark.parametrize(
+    ("content", "expected"),
+    [
+        (f"See [Fake]({OTHER}).", "See Fake."),
+        (f'See [Fake]({OTHER} "title").', "See Fake."),
+        (f"See [a [b] c]({OTHER}).", "See a [b] c."),
+        (f"See <{OTHER}>.", f"See `{OTHER}`."),
+        (f"See {OTHER}.", f"See `{OTHER}`."),
+        (f"See [{OTHER}]({OTHER}).", f"See `{OTHER}`."),
+        ("See [x](javascript:alert(1)).", "See x."),
+        ("See [x](http://[bad).", "See x."),
+    ],
+)
+def test_unverified_inline_links_are_removed_from_the_prose(content: str, expected: str) -> None:
+    """Synthesis is told to cite inline, so checking only `sources` left invented links standing."""
+    verified, notes = _verify_prose(content)
+    assert verified.sections[0].content == expected
+    assert len(notes) == 1 and "inline link" in notes[0]
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        f"See [Real]({URL}).",
+        f"See [Real]({URL}/#part), {URL}, and <{URL}>.",
+        f"See [{URL}]({URL}).",
+        "See [above](#section).",
+        f"Call `{OTHER}` first.",
+        f"```\ncurl {OTHER}\n```",
+        "Neither array[0] nor [brackets] is a link.",
+    ],
+)
+def test_verified_links_and_code_are_left_alone(content: str) -> None:
+    verified, notes = _verify_prose(content)
+    assert verified.sections[0].content == content
+    assert notes == []
+
+
+def test_unverified_links_are_removed_from_the_summary_too() -> None:
+    verified, notes = _verify_prose("Body", summary=f"Per [Fake]({OTHER}), yes.")
+    assert verified.summary == "Per Fake, yes."
+    assert OTHER in notes[0]
+
+
+def test_a_url_with_parentheses_matches_its_escaped_form() -> None:
+    """Findings are shown to synthesis with parentheses percent-encoded, so it cites them that way."""
+    url = "https://en.wikipedia.org/wiki/Python_(language)"
+    content = f"[A]({url}) and [B]({url.replace('(', '%28').replace(')', '%29')})"
+    verified, notes = _verify_prose(content, url)
+    assert verified.sections[0].content == content
+    assert notes == []
+
+
+def test_a_malformed_url_is_dropped_not_raised() -> None:
+    """`urlsplit` raises on an unclosed IPv6 bracket; a model's typo must not fail the run."""
+    verified = verify_finding(finding_citing("http://[bad", URL), {URL, "http://[also-bad"})
+    assert [s.identifier for s in verified.sources] == [URL]

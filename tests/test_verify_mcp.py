@@ -129,3 +129,45 @@ def test_mcp_identifier_requires_token_boundaries() -> None:
 
     verified = verify_finding(finding, fetched_urls(history), mcp_evidence(history, TOOLS))
     assert verified.sources == []
+
+
+# --- spilled returns: a large result is stored, and read back through a different tool ---
+
+HANDLE = "run/call.0"
+SPILL_PREVIEW = f"[Tool output too large (60,012 chars); stored to handle {HANDLE!r}. Read it with ...]\npreview"
+
+
+def _spill_history(reader: str, returned: str, *, handle: str = HANDLE, pattern: str = KEY) -> list[object]:
+    from pydantic_ai.messages import ModelRequest, ModelResponse, ToolCallPart, ToolReturnPart
+
+    return [
+        *mcp_call_history("get_item_fulltext", SPILL_PREVIEW),
+        ModelResponse(
+            parts=[ToolCallPart(tool_name=reader, args={"handle": handle, "pattern": pattern}, tool_call_id="r1")]
+        ),
+        ModelRequest(parts=[ToolReturnPart(tool_name=reader, content=returned, tool_call_id="r1")]),
+    ]
+
+
+def _keeps(history: list[object], key: str) -> bool:
+    finding = finding_citing(mcp=[("zotero", key)])
+    return bool(verify_finding(finding, set(), mcp_evidence(history, TOOLS)).sources)
+
+
+def test_an_id_read_back_from_a_spilled_return_is_evidence() -> None:
+    """Large returns leave only a preview in history, so real IDs arrive through the reader tools."""
+    for reader in ("read_tool_result", "grep_tool_result"):
+        history = _spill_history(reader, f"[handle {HANDLE!r}: 1 matching line(s); showing 1]\n12: key {KEY}")
+        assert _keeps(history, KEY), f"an ID read through {reader} was dropped"
+
+
+def test_searching_a_spill_for_an_invented_id_does_not_verify_it() -> None:
+    """The reader's header echoes the model's own pattern, which is not something the server said."""
+    header = f"[handle {HANDLE!r}: 0 matching line(s); showing 0, pattern={GHOST!r}]"
+    assert not _keeps(_spill_history("read_tool_result", header, pattern=GHOST), GHOST)
+
+
+def test_a_spill_from_an_unmapped_tool_is_not_mcp_evidence() -> None:
+    """A spilled web page is read back the same way, and must not vouch for a library item."""
+    history = _spill_history("read_tool_result", f"[handle 'run/web.0': ...]\n{KEY}", handle="run/web.0")
+    assert not _keeps(history, KEY)

@@ -348,3 +348,156 @@ def test_resuming_with_gap_checking_status_runs_gap_check(
     )
     assert "follow-up-b" in state.findings
     assert state.round == 2
+
+
+# --- provider failures after the research is paid for ------------------------------------
+
+def test_a_failing_critic_ships_the_report_marked_unreviewed(
+    brief: BriefFactory, run_pipeline: PipelineRunner, tmp_path: Path
+) -> None:
+    """A 503 from the critic used to fail the run and discard a finished report."""
+    st, report, _ = run_pipeline(brief(), critic=failing_worker_model())
+
+    assert report.summary == "summary"
+    assert unresolved_mentioning(report, "not independently reviewed")
+    assert st.status == "done" and st.critic_passed is False
+    assert ResearchState.load(tmp_path / "state.json").report == report
+
+
+def test_a_failing_gap_check_still_produces_a_report(brief: BriefFactory, run_pipeline: PipelineRunner) -> None:
+    st, report, _ = run_pipeline(brief(), gap=failing_worker_model())
+
+    assert set(st.findings) == {"a", "b"}
+    assert unresolved_mentioning(report, "gap check failed")
+
+
+def test_a_failing_rewrite_keeps_the_previous_draft(brief: BriefFactory, run_pipeline: PipelineRunner) -> None:
+    from pydantic_ai.models.function import FunctionModel
+
+    first = recording_synthesis_model()
+
+    def respond(messages, info):
+        if first.calls["prompts"]:
+            raise RuntimeError("HTTP 503")
+        return first.function(messages, info)
+
+    _, report, _ = run_pipeline(
+        brief(), synthesis=FunctionModel(respond), critic=writing_critic_model(issues=["too thin"])
+    )
+    assert report.summary == "draft 1"
+    assert "too thin" in report.unresolved
+
+
+def test_a_malformed_source_url_in_the_report_does_not_fail_the_run(
+    brief: BriefFactory, run_pipeline: PipelineRunner
+) -> None:
+    from pydantic_ai.models.test import TestModel
+
+    bad = {"kind": "web", "identifier": "http://[bad", "title": "T", "quoted_snippet": "s"}
+    synthesis = TestModel(
+        custom_output_args={
+            "question": "Q?", "summary": "s", "unresolved": [], "assumptions": [],
+            "sections": [{"heading": "H", "content": "c", "sources": [bad]}],
+        }
+    )
+    _, report, _ = run_pipeline(brief(), synthesis=synthesis)
+    assert report.sections[0].sources == []
+    assert unresolved_mentioning(report, "http://[bad")
+
+
+# --- checkpointing within a round ---------------------------------------------------------
+
+def _interrupted_after_first_finding(state: ResearchState, state_path: Path, config, console) -> None:
+    """Run one round where "a" fails, "b" succeeds and "c" hangs; interrupt it once "b" is saved."""
+    import asyncio
+
+    from pydantic_ai.models.function import FunctionModel
+
+    from deep_research.agents import build_worker_agent
+    from deep_research.research import research_round
+
+    async def respond(messages, info):
+        prompt = str(messages[0].parts[-1].content)
+        if "research: a\n" in prompt:
+            raise RuntimeError("HTTP 503")
+        if "research: c\n" in prompt:
+            await asyncio.Event().wait()
+        return worker_model().function(messages, info)
+
+    async def go() -> None:
+        agent = build_worker_agent(config)
+        with agent.override(model=FunctionModel(respond)):
+            task = asyncio.create_task(
+                research_round(
+                    agent, ["a", "b", "c"], state, state_path, config, RunBudget.from_config(config), console
+                )
+            )
+            async with asyncio.timeout(20):
+                while not (state_path.exists() and ResearchState.load(state_path).findings):
+                    await asyncio.sleep(0.01)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+    asyncio.run(go())
+
+
+def test_an_interrupted_round_keeps_the_findings_that_finished(
+    brief: BriefFactory, run_pipeline: PipelineRunner, config, console, tmp_path: Path
+) -> None:
+    """Findings used to be saved only when the whole round ended, so a Ctrl-C lost all of them."""
+    path = tmp_path / "interrupted.json"
+    questions = ["a", "b", "c"]
+    state = ResearchState(
+        brief=brief(subquestions=questions), open_subquestions=questions, unresolved_subquestions=["b"]
+    )
+    _interrupted_after_first_finding(state, path, config, console)
+
+    saved = ResearchState.load(path)
+    assert list(saved.findings) == ["b"]
+    assert saved.open_subquestions == ["a", "c"], "failed and unfinished work must both be retried"
+    assert saved.unresolved_subquestions == [], "an answered question must not also be listed as a gap"
+
+    worker = worker_model()
+    resumed, _, _ = run_pipeline(saved.brief, state=saved, worker=worker)
+    assert set(resumed.findings) == {"a", "b", "c"}
+    assert worker.calls["n"] == 2, "the finished sub-question must not be researched again"
+
+
+def test_findings_keep_the_order_they_were_asked_in(
+    brief: BriefFactory, run_pipeline: PipelineRunner
+) -> None:
+    import asyncio
+
+    from pydantic_ai.models.function import FunctionModel
+
+    finished: list[str] = []
+
+    async def respond(messages, info):
+        first = "research: a\n" in str(messages[0].parts[-1].content)
+        while first and not finished:
+            await asyncio.sleep(0.01)
+        finished.append("a" if first else "b")
+        return worker_model().function(messages, info)
+
+    st, _, _ = run_pipeline(brief(), worker=FunctionModel(respond))
+    assert finished == ["b", "a"]
+    assert list(st.findings) == ["a", "b"]
+
+
+def test_a_failed_mid_round_checkpoint_does_not_stop_the_other_workers(
+    brief: BriefFactory, run_pipeline: PipelineRunner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_save = ResearchState.save
+    failures = {"n": 0}
+
+    def flaky(self: ResearchState, path: Path) -> None:
+        if len(self.findings) == 1 and not failures["n"]:
+            failures["n"] += 1
+            raise OSError("disk hiccup")
+        real_save(self, path)
+
+    monkeypatch.setattr(ResearchState, "save", flaky)
+    st, _, _ = run_pipeline(brief())
+    assert failures["n"] == 1
+    assert set(st.findings) == {"a", "b"}

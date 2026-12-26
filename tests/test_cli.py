@@ -436,3 +436,108 @@ def test_stats_skips_malformed_lines_and_shows_ratios(
     assert "Skipped 1 malformed" in out
     assert "10.0:1" in out
     assert "50.0%" in out
+
+
+# --- a finished report is never lost -----------------------------------------------------
+
+def _finishing_pipeline(monkeypatch: pytest.MonkeyPatch) -> dict[str, int]:
+    """Stand in for the pipeline: finish the run and leave the report in the checkpoint."""
+    calls = {"n": 0}
+
+    async def finish(config, project_dir, state, state_path, console, budget):
+        calls["n"] += 1
+        report = ResearchReport(question="Q?", summary="PAID FOR")
+        state.report, state.report_saved, state.status = report, False, "done"
+        state.save(state_path)
+        return report, {}
+
+    monkeypatch.setattr(cli, "_research_with_tool_sources", finish)
+    return calls
+
+
+def test_a_report_that_could_not_be_written_is_recovered_by_resuming(
+    finished_state: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The run was marked done before its report was saved, so a failed write lost it for good."""
+    calls = _finishing_pipeline(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    blocker = tmp_path / "reports"
+    blocker.write_text("a file where the directory should go")
+
+    assert cli.cmd_resume(resume_args(finished_state, force=True)) == 1
+    blocker.unlink()
+    assert cli.cmd_resume(resume_args(finished_state)) == 0
+
+    (saved,) = blocker.glob("*.md")
+    assert "PAID FOR" in saved.read_text(encoding="utf-8")
+    assert calls["n"] == 1, "recovering the report must not re-run the pipeline"
+
+    assert cli.cmd_resume(resume_args(finished_state)) == 0
+    assert len(list(blocker.glob("*.md"))) == 1, "a saved report must not be written again"
+
+
+def test_a_metrics_failure_does_not_lose_the_report(
+    finished_state: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _finishing_pipeline(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".deep_research" / "metrics.jsonl").mkdir(parents=True)
+
+    assert cli.cmd_resume(resume_args(finished_state, force=True)) == 0
+    assert len(list((tmp_path / "reports").glob("*.md"))) == 1
+
+
+def test_a_rendering_failure_happens_after_the_report_is_saved(
+    finished_state: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _finishing_pipeline(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+
+    def broken(markdown: str) -> None:
+        raise BrokenPipeError
+
+    monkeypatch.setattr(cli, "Markdown", broken)
+    with pytest.raises(BrokenPipeError):
+        cli.cmd_resume(resume_args(finished_state, force=True))
+    assert len(list((tmp_path / "reports").glob("*.md"))) == 1
+
+
+# --- resuming a run its spend limit stopped ----------------------------------------------
+
+def _resumed_queue(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
+    """Record what each resume hands to the pipeline."""
+    queues: list[list[str]] = []
+
+    async def record(config, project_dir, state, state_path, console, budget):
+        queues.append(list(state.open_subquestions))
+        return ResearchReport(question="Q?", summary="s"), {}
+
+    monkeypatch.setattr(cli, "_research_with_tool_sources", record)
+    return queues
+
+
+def test_a_spend_limit_on_resume_requeues_what_was_skipped(
+    finished_state: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The brief's budgets don't grow here, so this used to answer "nothing to resume"."""
+    queues = _resumed_queue(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    state = ResearchState.load(finished_state)
+    state.brief.breadth_budget = 5  # room for two of the three that were skipped
+    state.save(finished_state)
+
+    assert cli.cmd_resume(resume_args(finished_state)) == 0
+    assert queues == [], "a plain resume must still cost nothing"
+    assert "--spend-limit-usd" in capsys.readouterr().out
+
+    assert cli.cmd_resume(resume_args(finished_state, spend_limit_usd=10.0)) == 0
+    assert queues == [["s3", "s4"]]
+
+
+def test_a_spend_limit_does_not_override_a_full_breadth_budget(
+    finished_state: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    queues = _resumed_queue(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    assert cli.cmd_resume(resume_args(finished_state, spend_limit_usd=10.0)) == 0
+    assert queues == []

@@ -314,16 +314,45 @@ def _preflight_mcp(config: AppConfig, project_dir: Path, console: Console) -> bo
 
 
 def _save_report(
-    config: AppConfig, project_dir: Path, report: ResearchReport, console: Console
-) -> None:
-    markdown = report.to_markdown()
-    console.print(Markdown(markdown))
+    config: AppConfig,
+    project_dir: Path,
+    report: ResearchReport,
+    state: ResearchState,
+    state_path: Path,
+    console: Console,
+) -> bool:
+    """Write the report to disk, then print it. Returns whether it was written.
 
+    In that order because the report is what the whole run paid for: once it is on disk, nothing
+    that goes wrong while rendering it can lose it. If writing fails, the report is still in the
+    checkpoint, and resuming writes it out without re-running anything.
+    """
+    markdown = report.to_markdown()
     report_dir = config.report_dir(project_dir)
-    report_dir.mkdir(parents=True, exist_ok=True)
     report_path = report_dir / f"{unique_run_prefix()}-{slug(report.question)}.md"
-    report_path.write_text(markdown, encoding="utf-8")
-    console.print(f"\n[dim]Report saved to {rich_escape(str(report_path))}[/]")
+    error: OSError | None = None
+    try:
+        report_dir.mkdir(parents=True, exist_ok=True)
+        report_path.write_text(markdown, encoding="utf-8")
+    except OSError as exc:
+        error = exc
+    else:
+        state.report_saved = True
+        try:
+            state.save(state_path)
+        except OSError as exc:
+            console.print(f"[yellow]Could not update the checkpoint:[/] {rich_escape(str(exc))}")
+
+    console.print(Markdown(markdown))
+    if error is None:
+        console.print(f"\n[dim]Report saved to {rich_escape(str(report_path))}[/]")
+        return True
+    console.print(f"\n[red]Could not save the report:[/] {rich_escape(str(error))}")
+    console.print(
+        "[dim]It is kept in the checkpoint. Fix the problem, then write it out with: "
+        f'deep-research resume "{rich_escape(str(state_path))}"[/]'
+    )
+    return False
 
 
 def cmd_init(args: argparse.Namespace) -> int:
@@ -409,13 +438,15 @@ def cmd_run(args: argparse.Namespace) -> int:
             )
             return 1
 
-        _record_metrics(
-            config, project_dir, state, report, time.monotonic() - start_time, budget, mcp_server_stats
-        )
+        duration = time.monotonic() - start_time
 
-    _save_report(config, project_dir, report, console)
+    saved = _save_report(config, project_dir, report, state, state_path, console)
+    try:
+        _record_metrics(config, project_dir, state, report, duration, budget, mcp_server_stats)
+    except OSError as exc:
+        console.print(f"[yellow]Could not record run metrics:[/] {rich_escape(str(exc))}")
     _print_spend(budget, config, console)
-    return 0
+    return 0 if saved else 1
 
 
 def _raise_brief_budgets(state: ResearchState, args: argparse.Namespace) -> bool:
@@ -437,7 +468,7 @@ def _raise_brief_budgets(state: ResearchState, args: argparse.Namespace) -> bool
 
 
 def _requeue_unresolved(state: ResearchState, console: Console) -> None:
-    """Put budget-skipped sub-questions back on the queue, now that there's budget for them."""
+    """Put skipped sub-questions back on the queue, as far as the breadth budget has room."""
     remaining_slots = max(0, state.brief.breadth_budget - len(state.findings))
     requeued = state.unresolved_subquestions[:remaining_slots]
     if not requeued:
@@ -448,7 +479,7 @@ def _requeue_unresolved(state: ResearchState, console: Console) -> None:
         return
     state.open_subquestions = existing + added
     state.status = "researching"
-    console.print(f"[green]Budget raised — requeuing {len(added)} skipped sub-question(s).[/]")
+    console.print(f"[green]Requeuing {len(added)} skipped sub-question(s).[/]")
 
 
 def _load_checkpoint(
@@ -519,15 +550,20 @@ def cmd_resume(args: argparse.Namespace) -> int:
     console.print(f"[bold]Resuming research[/]: {rich_escape(state.brief.question)}")
 
     raised = _raise_brief_budgets(state, args)
-    if raised:
+    # A run stopped by its spend limit has room left in the brief's budgets, so neither of them
+    # grows. An explicit spend limit for this leg is the request to go and get what was skipped.
+    if raised or args.spend_limit_usd is not None:
         _requeue_unresolved(state, console)
-        if state.status == "done" and not state.open_subquestions and not budget_exhausted(state):
-            state.status = "gap_checking"
+    if raised and state.status == "done" and not state.open_subquestions and not budget_exhausted(state):
+        state.status = "gap_checking"
 
     # Resuming a finished run re-runs synthesis and critique for the same findings and the same
     # conclusion — real model calls, real money, no new information. Only worth it if there is
     # actually more work to do (a raised budget) or the user explicitly asks for a redo.
     if state.status == "done" and not state.open_subquestions and not args.force:
+        if state.report is not None and not state.report_saved:
+            console.print("[yellow]This run completed, but its report was never saved. Saving it now.[/]")
+            return 0 if _save_report(config, project_dir, state.report, state, state_path, console) else 1
         console.print("[yellow]This run already completed and no work is outstanding.[/]")
         console.print(
             "[dim]Nothing to resume. Raise a budget to research what was skipped "
@@ -535,6 +571,11 @@ def cmd_resume(args: argparse.Namespace) -> int:
             "on the existing findings, or start a new run.[/]"
         )
         if state.unresolved_subquestions:
+            if len(state.findings) < state.brief.breadth_budget:
+                console.print(
+                    "[dim]The breadth budget still has room: pass --spend-limit-usd to retry the "
+                    "skipped sub-questions with a fresh budget.[/]"
+                )
             console.print(f"[dim]{len(state.unresolved_subquestions)} sub-question(s) were never researched:[/]")
             for question in state.unresolved_subquestions:
                 console.print(f"[dim]  - {rich_escape(question)}[/]")
@@ -557,13 +598,15 @@ def cmd_resume(args: argparse.Namespace) -> int:
             )
             return 1
 
-        _record_metrics(
-            config, project_dir, state, report, time.monotonic() - start_time, budget, mcp_server_stats
-        )
+        duration = time.monotonic() - start_time
 
-    _save_report(config, project_dir, report, console)
+    saved = _save_report(config, project_dir, report, state, state_path, console)
+    try:
+        _record_metrics(config, project_dir, state, report, duration, budget, mcp_server_stats)
+    except OSError as exc:
+        console.print(f"[yellow]Could not record run metrics:[/] {rich_escape(str(exc))}")
     _print_spend(budget, config, console)
-    return 0
+    return 0 if saved else 1
 
 
 def _avg(values: list[float] | list[int] | list[bool]) -> float:
@@ -706,7 +749,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--depth-budget", type=int, default=None, help="Raise the resumed run's depth budget (follow-up rounds)"
     )
     resume_parser.add_argument(
-        "--spend-limit-usd", type=float, default=None, help="Spend ceiling for the resumed leg of the run"
+        "--spend-limit-usd", type=float, default=None, help="Spend ceiling for the resumed leg of the run, requeuing skipped sub-questions the breadth budget has room for",
     )
     resume_parser.add_argument(
         "--force", action="store_true",

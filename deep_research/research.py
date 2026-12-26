@@ -421,24 +421,44 @@ async def research_round(
     worker_agent: Agent[None, SubFinding],
     subquestions: list[str],
     state: ResearchState,
+    state_path: Path,
     config: AppConfig,
     budget: RunBudget,
     console: Console,
     sources: ToolSources = NO_TOOL_SOURCES,
 ) -> tuple[dict[str, SubFinding], list[str]]:
-    """Research every sub-question concurrently. Returns `(findings, failed_subquestions)`."""
+    """Research every sub-question concurrently. Returns `(findings, failed_subquestions)`.
+
+    Each finding is moved from the queue into `state.findings` and checkpointed as soon as its
+    worker finishes, so an interrupted round loses only the workers still running. A failed
+    sub-question stays queued until the round ends, so a resume after an interruption retries it.
+    """
+    before = dict(state.findings)
     semaphore = asyncio.Semaphore(max(1, config.budgets.worker_concurrency))
 
     async def bounded(subquestion: str) -> tuple[str, SubFinding | None]:
         async with semaphore:
-            return subquestion, await _research_one(
+            finding = await _research_one(
                 worker_agent, subquestion, state, config, budget, console, sources
             )
+        if finding is not None:
+            state.findings[subquestion] = finding
+            state.open_subquestions = [q for q in state.open_subquestions if q != subquestion]
+            _clear_resolved(state)
+            try:
+                state.save(state_path)
+            except OSError as exc:
+                # Raising here would cancel every other worker in the round. The caller saves
+                # again when the round ends, and a persistent problem surfaces there.
+                console.print(f"[yellow]Could not checkpoint a finding:[/] {rich_escape(str(exc))}")
+        return subquestion, finding
 
     with span(config, "research round {round}", round=state.round, subquestion_count=len(subquestions)):
         results = await asyncio.gather(*(bounded(q) for q in subquestions))
 
     findings = {q: f for q, f in results if f is not None}
+    # Workers finish in any order; report them in the order they were asked.
+    state.findings = {**before, **findings}
     failed = [q for q, f in results if f is None]
     return findings, failed
 
@@ -514,6 +534,40 @@ UNVERIFIED_NOTE = (
     "could check it. Treat its claims as unverified."
 )
 
+CRITIC_FAILED_NOTE = (
+    "The report was not independently reviewed: the critic failed to run. Treat its claims as "
+    "unverified."
+)
+
+GAP_CHECK_FAILED_NOTE = (
+    "Coverage was not checked for gaps after the last research round: the gap check failed to run."
+)
+
+
+async def _gap_check_or_skip(
+    gap_check_agent: Agent[None, GapCheckResult],
+    state: ResearchState,
+    config: AppConfig,
+    budget: RunBudget,
+    console: Console,
+    notes: list[str],
+) -> GapCheckResult | None:
+    """Look for gaps, or return `None` if that couldn't be done.
+
+    Either failure is a reason to stop looking for more work, not to throw away the findings. A
+    failure other than the budget is added to `notes`, for the report's `unresolved` list.
+    """
+    try:
+        return await run_gap_check(gap_check_agent, state, config, budget)
+    except UsageLimitExceeded as exc:
+        console.print(
+            f"[yellow]Budget reached before the gap check could run:[/] {rich_escape(str(exc))}"
+        )
+    except Exception as exc:  # noqa: BLE001 — contained on purpose, see the docstring
+        console.print(f"[yellow]Gap check failed — continuing without it:[/] {rich_escape(str(exc))}")
+        notes.append(GAP_CHECK_FAILED_NOTE)
+    return None
+
 
 async def _critique_or_skip(
     critic_agent: Agent[None, CriticVerdict],
@@ -523,10 +577,10 @@ async def _critique_or_skip(
     budget: RunBudget,
     console: Console,
 ) -> tuple[CriticVerdict, bool]:
-    """Critique the draft. Returns `(verdict, budget_ran_out)`.
+    """Critique the draft. Returns `(verdict, skipped)`.
 
-    Losing the whole report because there wasn't enough budget left to *review* it would be the
-    worst of both outcomes — the expensive part is already paid for. An unverified report that
+    Losing the whole report because it couldn't be *reviewed* — no budget left, or the critic's
+    provider is down — would be the worst of both outcomes — the expensive part is already paid for. An unverified report that
     says so is more useful than no report, and saying so is the honest half (PRD §10).
     """
     try:
@@ -537,6 +591,15 @@ async def _critique_or_skip(
         )
         verdict = CriticVerdict(
             passed=False, issues=[UNVERIFIED_NOTE], follow_up_subquestions=[], reasoning=str(exc)
+        )
+        return verdict, True
+    except Exception as exc:  # noqa: BLE001 — contained on purpose, see the docstring
+        console.print(
+            f"[yellow]The critic failed — shipping the report unreviewed:[/] {rich_escape(str(exc))}\n"
+            "[dim]Re-run the write-up and review later with: deep-research resume --force <state-file>[/]"
+        )
+        verdict = CriticVerdict(
+            passed=False, issues=[CRITIC_FAILED_NOTE], follow_up_subquestions=[], reasoning=str(exc)
         )
         return verdict, True
 
@@ -653,16 +716,12 @@ async def _run_research_pipeline_inner(
     budget: RunBudget,
     sources: ToolSources,
 ) -> ResearchReport:
+    run_notes: list[str] = []
     # Handle resuming a completed run whose `--depth-budget` was raised while room remains.
     if state.status == "gap_checking" and not state.open_subquestions and not budget_exhausted(state):
         console.print("[dim]Checking for gaps after raised depth budget...[/]")
-        try:
-            gap = await run_gap_check(gap_check_agent, state, config, budget)
-        except UsageLimitExceeded as exc:
-            console.print(
-                f"[yellow]Budget reached before the gap check could run:[/] {rich_escape(str(exc))}"
-            )
-        else:
+        gap = await _gap_check_or_skip(gap_check_agent, state, config, budget, console, run_notes)
+        if gap is not None:
             follow_ups = _fit_follow_ups(state, gap.follow_up_subquestions)
             if follow_ups:
                 console.print(f"[dim]{rich_escape(gap.reasoning)}[/]")
@@ -682,8 +741,9 @@ async def _run_research_pipeline_inner(
         state.status = "researching"
         state.save(state_path)
 
-        findings, failed = await research_round(worker_agent, batch, state, config, budget, console, sources)
-        state.findings.update(findings)
+        _, failed = await research_round(
+            worker_agent, batch, state, state_path, config, budget, console, sources
+        )
         _record_unresolved(state, failed)
         _clear_resolved(state)
         state.open_subquestions = []
@@ -696,15 +756,9 @@ async def _run_research_pipeline_inner(
         state.status = "gap_checking"
         state.save(state_path)
 
-        try:
-            gap = await run_gap_check(gap_check_agent, state, config, budget)
-        except UsageLimitExceeded as exc:
-            # Out of research budget. That's a reason to stop looking for more work, not to
-            # throw away the findings — fall through to synthesis on what we have.
-            console.print(
-                f"[yellow]Budget reached before the gap check could run:[/] {rich_escape(str(exc))}"
-            )
-            break
+        gap = await _gap_check_or_skip(gap_check_agent, state, config, budget, console, run_notes)
+        if gap is None:
+            break  # fall through to synthesis on what we have
         follow_ups = _fit_follow_ups(state, gap.follow_up_subquestions)
 
         if not follow_ups:
@@ -739,17 +793,19 @@ async def _run_research_pipeline_inner(
     for note in dropped_report_notes:
         console.print(f"[yellow]{rich_escape(note)}[/]")
 
+    state.report, state.report_saved = report, False
+
     console.print("[bold]Critiquing draft report...[/]")
     state.status = "critiquing"
     state.save(state_path)
-    verdict, out_of_budget = await _critique_or_skip(critic_agent, state, report, config, budget, console)
+    verdict, critique_skipped = await _critique_or_skip(critic_agent, state, report, config, budget, console)
     state.critic_rounds += 1
     state.critic_passed = verdict.passed
     state.save(state_path)
 
     revisions_left = MAX_REPORT_REVISIONS
     unsynthesized_findings = False
-    while not verdict.passed and not out_of_budget:
+    while not verdict.passed and not critique_skipped:
         console.print(
             f"[yellow]Critic found issues:[/] {rich_escape('; '.join(verdict.issues))}"
         )
@@ -762,9 +818,8 @@ async def _run_research_pipeline_inner(
             state.save(state_path)
 
             findings, failed = await research_round(
-                worker_agent, follow_ups, state, config, budget, console, sources
+                worker_agent, follow_ups, state, state_path, config, budget, console, sources
             )
-            state.findings.update(findings)
             if findings:
                 unsynthesized_findings = True
             _record_unresolved(state, failed)
@@ -804,6 +859,7 @@ async def _run_research_pipeline_inner(
             report, dropped_report_notes = verify_report(report, state)
             for note in dropped_report_notes:
                 console.print(f"[yellow]{rich_escape(note)}[/]")
+            state.report = report
         except UsageLimitExceeded as exc:
             # Keep the previous draft rather than losing the run: it's a report built from
             # fewer findings, which is exactly what `unresolved` is for.
@@ -811,11 +867,16 @@ async def _run_research_pipeline_inner(
                 f"[yellow]Budget reached before the report could be rewritten:[/] {rich_escape(str(exc))}"
             )
             break
+        except Exception as exc:  # noqa: BLE001 — same reasoning: a finished draft beats no report
+            console.print(
+                f"[yellow]Rewriting the report failed — keeping the previous draft:[/] {rich_escape(str(exc))}"
+            )
+            break
 
         console.print("[bold]Re-critiquing draft report...[/]")
         state.status = "critiquing"
         state.save(state_path)
-        verdict, out_of_budget = await _critique_or_skip(critic_agent, state, report, config, budget, console)
+        verdict, critique_skipped = await _critique_or_skip(critic_agent, state, report, config, budget, console)
         state.critic_rounds += 1
         state.critic_passed = verdict.passed
         state.save(state_path)
@@ -837,7 +898,7 @@ async def _run_research_pipeline_inner(
     # like "b" matches the "b" in "budget" and gets silently dropped from the report.
     for question in state.unresolved_subquestions:
         _add(f"Not researched (budget exhausted): {question}")
-    for note in dropped_report_notes:
+    for note in (*run_notes, *dropped_report_notes):
         _add(note)
     if not verdict.passed:
         for issue in verdict.issues:
@@ -856,6 +917,7 @@ async def _run_research_pipeline_inner(
     if updates:
         report = report.model_copy(update=updates)
 
+    state.report = report
     state.status = "synthesizing" if unsynthesized_findings else "done"
     state.save(state_path)
     return report

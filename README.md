@@ -434,7 +434,7 @@ dropped — a server called often and cited never is wrongly scoped or wrongly d
 ### Resuming an interrupted run
 
 Progress is checkpointed to `output.state_dir` (default `.deep_research/`, in your project
-folder) after every research round, gap-check, synthesis, and critique — a crash, a `Ctrl-C`, or a
+folder) after every finished sub-question, gap-check, synthesis, and critique — a crash, a `Ctrl-C`, or a
 budget error doesn't lose completed work. If a run is interrupted, it prints the checkpoint path;
 pick back up with:
 
@@ -452,6 +452,15 @@ resume instead, and the sub-questions that were skipped get requeued:
 
 ```bash
 deep-research resume .deep_research/<file>.json --breadth-budget 16
+```
+
+If it stopped on its spend, token, or request limit instead, the breadth budget usually still has
+room. Every resume starts with a fresh allowance of all three, so pass `--spend-limit-usd` to
+requeue what was skipped (raise `total_tokens_limit` or `request_limit` in `config.yaml` first if
+one of those was the limit you hit):
+
+```bash
+deep-research resume .deep_research/<file>.json --spend-limit-usd 10
 ```
 
 Resuming a run that is already complete with no outstanding work does nothing and costs nothing

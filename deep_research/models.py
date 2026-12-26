@@ -27,7 +27,10 @@ def _safe_web_url(url: str) -> str | None:
     """Return a Markdown-safe http(s) URL, or None if the scheme or whitespace is unsafe."""
     if any(ch.isspace() for ch in url):
         return None
-    parsed = urlsplit(url)
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        return None
     if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
         return None
     return url.replace("(", "%28").replace(")", "%29")
@@ -219,6 +222,15 @@ class ResearchState(BaseModel):
     critic_rounds: int = Field(default=0, description="How many times the critic has been called this run.")
     critic_passed: bool | None = Field(default=None, description="The most recent critique's verdict, if any.")
 
+    report: ResearchReport | None = Field(
+        default=None,
+        description="The latest draft, or the final report once `status` is 'done'. Kept here so a "
+        "report that was paid for survives a failure to write or print it.",
+    )
+    report_saved: bool = Field(
+        default=False, description="Whether `report` has been written to `output.report_dir`."
+    )
+
     def save(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         payload = self.model_dump_json(indent=2)
@@ -282,6 +294,9 @@ class ResearchReport(BaseModel):
             lines.append("")
 
         return "\n".join(lines).rstrip() + "\n"
+
+
+ResearchState.model_rebuild()  # resolves its forward reference to ResearchReport
 
 
 class McpServerStats(BaseModel):

@@ -182,3 +182,15 @@ def test_state_save_sets_owner_only_permissions(tmp_path: Path) -> None:
     make_state().save(path)
     mode = stat.S_IMODE(path.stat().st_mode)
     assert mode == 0o600
+
+
+def test_a_malformed_url_renders_as_text_instead_of_raising() -> None:
+    source = Source(identifier="http://[bad", title="T", quoted_snippet="s")
+    assert "](" not in source.render_markdown()
+
+
+def test_checkpoints_written_before_reports_were_stored_still_load() -> None:
+    state = ResearchState.model_validate(
+        {"brief": {"question": "Q?", "depth_budget": 1, "breadth_budget": 2}, "status": "done"}
+    )
+    assert state.report is None and state.report_saved is False

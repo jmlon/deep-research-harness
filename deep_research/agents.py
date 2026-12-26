@@ -247,7 +247,10 @@ def _make_web_fetch_guard(*, mcp_tool_names: Collection[str], has_mcp: bool):
         url = info.args.get("url")
         if not isinstance(url, str):
             return GuardrailResult.allow()
-        parsed = urlsplit(url)
+        try:
+            parsed = urlsplit(url)
+        except ValueError:
+            return GuardrailResult.block(f"Blocked fetch to malformed URL: {url!r}")
         scheme = parsed.scheme.lower()
         host = (parsed.hostname or "").strip().lower()
         if scheme not in ("http", "https") or not host:
