@@ -560,7 +560,7 @@ requires-dist = [
     { name = "logfire", specifier = ">=4.0,<5" },
     { name = "pydantic", specifier = ">=2.11,<3" },
     { name = "pydantic-ai", specifier = ">=2.31.0,<3" },
-    { name = "pydantic-ai-harness", specifier = ">=0.21.0,<0.22" },
+    { name = "pydantic-ai-harness", specifier = ">=1.0.0,<2" },
     { name = "pydantic-ai-slim", extras = ["duckduckgo", "web-fetch"], specifier = ">=2.31.0,<3" },
     { name = "pydantic-zotero-mcp", marker = "extra == 'zotero'", specifier = ">=0.1.1,<0.2" },
     { name = "python-dotenv", specifier = ">=1.1.0,<2" },
@@ -1671,16 +1671,16 @@ wheels = [
 
 [[package]]
 name = "pydantic-ai-harness"
-version = "0.21.0"
+version = "1.0.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "genai-prices" },
-    { name = "httpx" },
+    { name = "httpx2" },
     { name = "pydantic-ai-slim" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/57/91/637f34cfb65b9b1a627dc3e4500dff0740c3bd1d369259d40fa11d87e157/pydantic_ai_harness-0.21.0.tar.gz", hash = "sha256:5eb429d47977913ccec3e74e48479a6207863efebff9fa9afc4b20e52b01e44a", size = 2189073, upload-time = "2026-08-15T03:12:54.135Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/91/f0/bad8abfd4d9599c6c18604f82a230c73be12a1e69025d8abcd68a5b605e5/pydantic_ai_harness-1.0.0.tar.gz", hash = "sha256:8e3b25830d853d69981f1672802c4faea499275b7b9f7b04bdb18d7a9e4ddd33", size = 2616814, upload-time = "2026-12-23T00:24:02.342Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/6b/c1/dd669f17415da4d233581cbac8809ea1c2c3078d113289b96103362cdadc/pydantic_ai_harness-0.21.0-py3-none-any.whl", hash = "sha256:61c1facec51849adc2680569b5abe337e98836ad0e2adc8f79954d01aaa706e6", size = 632221, upload-time = "2026-08-15T03:12:52.466Z" },
+    { url = "https://files.pythonhosted.org/packages/71/80/d99461e38c7085522c949324b4caef749ae8487b40731ee140926adc9d90/pydantic_ai_harness-1.0.0-py3-none-any.whl", hash = "sha256:0d72357f0fb3be306de58aca3c9fd45720672e862366142f7944efc8e50c4136", size = 3079489, upload-time = "2026-12-23T00:23:50.719Z" },
 ]
 
 [[package]]

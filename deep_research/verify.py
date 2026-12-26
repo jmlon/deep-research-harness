@@ -36,12 +36,14 @@ to the server that produced them. Reading arguments alone — the natural extens
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
+import re
+from collections.abc import Collection, Mapping
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
 from pydantic_ai.messages import BaseToolCallPart, BaseToolReturnPart, ModelMessage
 
-from deep_research.models import Source, SubFinding
+from deep_research.models import ResearchReport, ResearchState, Source, SubFinding
 
 MIN_MCP_IDENTIFIER_LENGTH = 4
 """Below this, a substring match against a tool return proves nothing.
@@ -54,9 +56,49 @@ alphanumerics). A 1-3 character "identifier" would match almost any text by acci
 rejected rather than accepted on weak evidence.
 """
 
+_GENERIC_MCP_TOKENS = frozenset(
+    {
+        "true",
+        "false",
+        "null",
+        "none",
+        "item",
+        "items",
+        "text",
+        "title",
+        "data",
+        "type",
+        "name",
+        "http",
+        "https",
+    }
+)
+"""Common JSON structural literals/keys that must never pass as retrieved MCP item IDs."""
 
-def fetched_urls(messages: list[ModelMessage]) -> set[str]:
-    """URLs a successful tool call actually fetched during this run's message history."""
+
+def _normalize_url(url: str) -> str:
+    """Strip URL fragment and trailing path slash for tolerant exact-source comparison."""
+    parsed = urlsplit(url)
+    if parsed.scheme and parsed.netloc:
+        path = parsed.path.rstrip("/") or "/"
+        return urlunsplit((parsed.scheme.lower(), parsed.netloc.lower(), path, parsed.query, ""))
+    return url.rstrip("/")
+
+
+def _source_key(source: Source) -> tuple[str, str | None, str]:
+    """Canonical identity tuple for matching a cited source across verification steps."""
+    identifier = _normalize_url(source.identifier) if source.kind == "web" else source.identifier
+    server = None if source.kind == "web" else source.server
+    return (source.kind, server, identifier)
+
+
+def fetched_urls(
+    messages: list[ModelMessage],
+    *,
+    exclude_tools: Collection[str] = (),
+) -> set[str]:
+    """URLs a successful web-fetch tool call actually fetched during this run's message history."""
+    excluded = set(exclude_tools)
     returns_by_call_id = {
         part.tool_call_id: part
         for message in messages
@@ -68,6 +110,8 @@ def fetched_urls(messages: list[ModelMessage]) -> set[str]:
     for message in messages:
         for part in getattr(message, "parts", []):
             if not isinstance(part, BaseToolCallPart):
+                continue
+            if excluded and part.tool_name in excluded:
                 continue
             args = part.args_as_dict() if part.args else {}
             url = args.get("url")
@@ -121,16 +165,27 @@ def source_retrieved(source: Source, fetched: set[str], evidence: Mapping[str, s
 
     Polymorphic in `source.kind`, per PRD §10 — the two kinds carry different evidence:
 
-    - `web`: the exact URL was fetched successfully (checked against tool-call arguments).
-    - `mcp`: the identifier appears in what that server successfully returned. Well-formedness is
-      not evidence: a plausible-looking 8-character key no call ever returned is still dropped.
+    - `web`: the URL (allowing fragment/trailing-slash normalization) was fetched successfully.
+    - `mcp`: the identifier appears on token boundaries in what that server successfully returned.
+      Well-formedness and generic JSON literals are not evidence.
     """
     if source.kind == "web":
-        return source.identifier in fetched
+        if source.identifier in fetched:
+            return True
+        normalized_fetched = {_normalize_url(u) for u in fetched}
+        return _normalize_url(source.identifier) in normalized_fetched
 
-    if source.server is None or len(source.identifier) < MIN_MCP_IDENTIFIER_LENGTH:
+    if (
+        source.server is None
+        or len(source.identifier) < MIN_MCP_IDENTIFIER_LENGTH
+        or source.identifier.lower() in _GENERIC_MCP_TOKENS
+    ):
         return False
-    return source.identifier in evidence.get(source.server, "")
+    text = evidence.get(source.server, "")
+    if not text:
+        return False
+    pattern = rf"(?<![A-Za-z0-9_]){re.escape(source.identifier)}(?![A-Za-z0-9_])"
+    return re.search(pattern, text) is not None
 
 
 def verify_finding(
@@ -143,7 +198,7 @@ def verify_finding(
     Closes the "agent cites a source it never really read" failure mode (PRD §8), for both source
     kinds. Dropped sources are noted in `contradictions` rather than silently disappearing, so a
     human reviewing the final report can still see that something was claimed but not
-    substantiated.
+    substantiated. If every claimed source was dropped, confidence is downgraded to `"low"`.
 
     `evidence` defaults to empty, which means *no* MCP citation verifies. That is the correct
     default rather than an inconvenient one: an empty map means no recognized MCP tool returned
@@ -156,4 +211,41 @@ def verify_finding(
 
     kept = [s for s in finding.sources if source_retrieved(s, fetched, evidence)]
     note = "Dropped unverified source(s) not confirmed retrieved this run: " + ", ".join(s.label() for s in dropped)
-    return finding.model_copy(update={"sources": kept, "contradictions": [*finding.contradictions, note]})
+    updates: dict[str, Any] = {"sources": kept, "contradictions": [*finding.contradictions, note]}
+    if not kept:
+        updates["confidence"] = "low"
+    return finding.model_copy(update=updates)
+
+
+def verify_report(report: ResearchReport, state: ResearchState) -> tuple[ResearchReport, list[str]]:
+    """Drop any report section citation that is not present in the verified `state.findings`.
+
+    Returns `(report, dropped_notes)`. If nothing was dropped, returns `(report, [])` untouched.
+    """
+    allowed = {
+        _source_key(source)
+        for finding in state.findings.values()
+        for source in finding.sources
+    }
+
+    dropped: list[Source] = []
+    updated_sections = []
+    changed = False
+    for section in report.sections:
+        kept = [s for s in section.sources if _source_key(s) in allowed]
+        section_dropped = [s for s in section.sources if _source_key(s) not in allowed]
+        if section_dropped:
+            changed = True
+            dropped.extend(section_dropped)
+            updated_sections.append(section.model_copy(update={"sources": kept}))
+        else:
+            updated_sections.append(section)
+
+    if not changed:
+        return report, []
+
+    notes = [
+        "Dropped unverified report citation(s) not present in findings: "
+        + ", ".join(s.label() for s in dropped)
+    ]
+    return report.model_copy(update={"sections": updated_sections}), notes

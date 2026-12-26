@@ -36,62 +36,59 @@ prices:
     input_usd_per_1m: 0.20
     output_usd_per_1m: 1.20
   "openrouter:openai/gpt-5.6-terra:batch":
-      input_usd_per_1m: 1.00
-      output_usd_per_1m: 6.00
-  "openrouter:google/google/gemma-4-31b-it":
-      input_usd_per_1m: 0.08
-      output_usd_per_1m: 0.35
+    input_usd_per_1m: 1.00
+    output_usd_per_1m: 6.00
+  "openrouter:google/gemma-4-31b-it":
+    input_usd_per_1m: 0.08
+    output_usd_per_1m: 0.35
   "openrouter:google/gemini-3.7-flash":
-      input_usd_per_1m: 0.375
-      output_usd_per_1m: 1.875
+    input_usd_per_1m: 0.375
+    output_usd_per_1m: 1.875
   "openrouter:google/gemini-3.6-flash":
-      input_usd_per_1m: 0.75
-      output_usd_per_1m: 3.75
+    input_usd_per_1m: 0.75
+    output_usd_per_1m: 3.75
   "openrouter:z-ai/glm-5.2":    # Not good for researcher
-      input_usd_per_1m: 0.21
-      output_usd_per_1m: 0.66
+    input_usd_per_1m: 0.21
+    output_usd_per_1m: 0.66
   "openrouter:z-ai/glm-5.3":
-      input_usd_per_1m: 1.40
-      output_usd_per_1m: 4.40
+    input_usd_per_1m: 1.40
+    output_usd_per_1m: 4.40
   "openrouter:moonshotai/kimi-k2.6":
-      input_usd_per_1m: 0.5493
-      output_usd_per_1m: 2.313
+    input_usd_per_1m: 0.5493
+    output_usd_per_1m: 2.313
   "openrouter:moonshotai/kimi-k3":
-      input_usd_per_1m: 2.60
-      output_usd_per_1m: 13.00
+    input_usd_per_1m: 2.60
+    output_usd_per_1m: 13.00
   "openrouter:qwen/qwen3.7-flash":
-      input_usd_per_1m: 0.03
-      output_usd_per_1m: 0.13
+    input_usd_per_1m: 0.03
+    output_usd_per_1m: 0.13
   "openrouter:qwen/qwen3.7-plus":
-      input_usd_per_1m: 0.32
-      output_usd_per_1m: 1.28
-  "openrouter:qwen/qwen3.7-plus":
-      input_usd_per_1m: 0.32
-      output_usd_per_1m: 1.28
+    input_usd_per_1m: 0.32
+    output_usd_per_1m: 1.28
   "openrouter:qwen/qwen3.8-27b":
-      input_usd_per_1m: 0.40
-      output_usd_per_1m: 3.00
+    input_usd_per_1m: 0.40
+    output_usd_per_1m: 3.00
   "openrouter:qwen/qwen3.7-max":
-      input_usd_per_1m: 1.475
-      output_usd_per_1m: 4.425
+    input_usd_per_1m: 1.475
+    output_usd_per_1m: 4.425
   "openrouter:qwen/qwen3.8-max":
-      input_usd_per_1m: 2.00
-      output_usd_per_1m: 6.00
+    input_usd_per_1m: 2.00
+    output_usd_per_1m: 6.00
   "openrouter:deepseek/deepseek-v4-flash-0731":
-      input_usd_per_1m: 0.065
-      output_usd_per_1m: 0.14
+    input_usd_per_1m: 0.065
+    output_usd_per_1m: 0.14
   "openrouter:deepseek/deepseek-v4-pro":
-      input_usd_per_1m: 0.66
-      output_usd_per_1m: 1.98
+    input_usd_per_1m: 0.66
+    output_usd_per_1m: 1.98
   "openrouter:deepseek/deepseek-v4-pro-0813":
-      input_usd_per_1m: 0.6026
-      output_usd_per_1m: 1.808
+    input_usd_per_1m: 0.6026
+    output_usd_per_1m: 1.808
   "openrouter:xiaomi/mimo-v2.5-pro":
-      input_usd_per_1m: 0.3045
-      output_usd_per_1m: 0.609
+    input_usd_per_1m: 0.3045
+    output_usd_per_1m: 0.609
   "openrouter:minimax/minimax-m3":
-      input_usd_per_1m: 0.23
-      output_usd_per_1m: 0.96
+    input_usd_per_1m: 0.23
+    output_usd_per_1m: 0.96
 
 
 search:

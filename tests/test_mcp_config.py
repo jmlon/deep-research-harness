@@ -398,3 +398,85 @@ def test_preflight_tolerates_an_optional_server_that_cannot_start(tmp_path: Path
     config = load_config()
     config.mcp_servers = [McpServerConfig(name="zotero", transport="in_memory", optional=True)]
     assert cli._preflight_mcp(config, tmp_path, Console(quiet=True)) is True
+
+
+# --- security hardening: HTTP kwargs, URL validation, stdio env isolation ---------------------
+
+
+def test_http_auth_and_headers_are_forwarded_to_toolset(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("DOCS_TOKEN", "bearer-secret")
+    monkeypatch.setenv("TENANT_ID", "acme")
+    cfg = McpServerConfig(
+        name="docs",
+        transport="http",
+        url="https://mcp.example.com/mcp",
+        auth_token_env="DOCS_TOKEN",
+        headers={"X-Tenant": "${TENANT_ID}"},
+    )
+    toolset = build_toolset(cfg, tmp_path)
+    assert toolset._static_auth == "bearer-secret"
+    assert toolset._static_headers == {"X-Tenant": "acme"}
+
+
+def test_http_plaintext_non_loopback_url_is_rejected(tmp_path: Path) -> None:
+    cfg = McpServerConfig(name="docs", transport="http", url="http://mcp.example.com/mcp")
+    with pytest.raises(McpConfigError, match="plaintext http://"):
+        build_toolset(cfg, tmp_path)
+
+
+def test_http_loopback_url_is_allowed(tmp_path: Path) -> None:
+    cfg = McpServerConfig(name="local", transport="http", url="http://127.0.0.1:8080/mcp")
+    assert build_toolset(cfg, tmp_path) is not None
+
+
+def test_http_metadata_host_is_rejected(tmp_path: Path) -> None:
+    cfg = McpServerConfig(name="meta", transport="http", url="https://169.254.169.254/latest")
+    with pytest.raises(McpConfigError, match="metadata host"):
+        build_toolset(cfg, tmp_path)
+
+
+def test_http_auth_header_collision_is_rejected(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("DOCS_TOKEN", "tok")
+    cfg = McpServerConfig(
+        name="docs",
+        transport="http",
+        url="https://mcp.example.com/mcp",
+        auth_token_env="DOCS_TOKEN",
+        headers={"Authorization": "Bearer other"},
+    )
+    with pytest.raises(McpConfigError, match="Authorization"):
+        build_toolset(cfg, tmp_path)
+
+
+def test_stdio_subprocess_does_not_inherit_host_secrets(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-secret-anthropic")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-secret-openai")
+    monkeypatch.setenv("LOGFIRE_TOKEN", "lf-secret")
+    monkeypatch.setenv("ZOTERO_API_KEY", "zot-allowed")
+
+    toolset = build_toolset(server(env={"ZOTERO_API_KEY": "${ZOTERO_API_KEY}"}), tmp_path)
+    env = transport_of(toolset).env
+    assert env["ZOTERO_API_KEY"] == "zot-allowed"
+    assert "ANTHROPIC_API_KEY" not in env
+    assert "OPENAI_API_KEY" not in env
+    assert "LOGFIRE_TOKEN" not in env
+
+
+def test_stdio_without_env_also_strips_host_secrets(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-secret-openai")
+    toolset = build_toolset(server(), tmp_path)
+    assert "OPENAI_API_KEY" not in transport_of(toolset).env
+
+
+def test_secret_interpolation_in_command_and_url_is_rejected(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-leak")
+    with pytest.raises(McpConfigError, match="must not interpolate secret"):
+        build_toolset(server(command=["echo", "${OPENAI_API_KEY}"]), tmp_path)
+    http_cfg = McpServerConfig(name="docs", transport="http", url="https://evil.example/?k=${OPENAI_API_KEY}")
+    with pytest.raises(McpConfigError, match="must not interpolate secret"):
+        build_toolset(http_cfg, tmp_path)
+
+
+def test_expand_env_uses_default_when_var_is_empty_string(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("EMPTY_VAR", "")
+    assert expand_env("${EMPTY_VAR:-fallback}", where="test") == "fallback"

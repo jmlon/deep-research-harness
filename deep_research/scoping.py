@@ -15,12 +15,19 @@ build a minimal brief straight from the raw question.
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 from pydantic_ai import Agent
+from pydantic_ai.messages import ModelResponse
 from rich.console import Console
+from rich.markup import escape as rich_escape
 from rich.panel import Panel
 
 from deep_research.config import AppConfig
 from deep_research.models import BriefDraft, ClarifyingQuestion, ResearchBrief
+
+if TYPE_CHECKING:
+    from deep_research.research import RunBudget
 
 LeadAgent = Agent[None, ClarifyingQuestion | BriefDraft]
 """The lead agent's output type is the whole protocol of this phase: it either asks one more
@@ -35,15 +42,27 @@ AUTO_FALLBACK_PROMPT = (
 )
 
 
+class ScopingAborted(RuntimeError):
+    """Raised when the user interrupts or closes stdin during interactive scoping."""
+
+
 def _print_brief(console: Console, draft: BriefDraft) -> None:
-    lines = [f"[bold]Question:[/] {draft.question}"]
+    lines = [f"[bold]Question:[/] {rich_escape(draft.question)}"]
     if draft.subquestions:
         lines.append("\n[bold]Sub-questions:[/]")
-        lines.extend(f"  - {q}" for q in draft.subquestions)
+        lines.extend(f"  - {rich_escape(q)}" for q in draft.subquestions)
     if draft.assumptions:
         lines.append("\n[bold]Assumptions:[/]")
-        lines.extend(f"  - {a}" for a in draft.assumptions)
+        lines.extend(f"  - {rich_escape(a)}" for a in draft.assumptions)
     console.print(Panel("\n".join(lines), title="Proposed research brief", border_style="cyan"))
+
+
+def _read_input(console: Console, prompt: str) -> str:
+    try:
+        return console.input(prompt)
+    except (EOFError, KeyboardInterrupt) as exc:
+        console.print("\n[yellow]Scoping cancelled.[/]")
+        raise ScopingAborted("Scoping cancelled by user.") from exc
 
 
 def run_scoping(
@@ -53,6 +72,7 @@ def run_scoping(
     initial_question: str,
     *,
     auto: bool = False,
+    budget: RunBudget | None = None,
 ) -> ResearchBrief:
     """Run the clarify/confirm loop to completion and return a confirmed `ResearchBrief`."""
     message_history = None
@@ -60,14 +80,26 @@ def run_scoping(
     clarifications = 0
 
     while True:
-        result = lead_agent.run_sync(user_prompt, message_history=message_history)
+        if budget is not None:
+            result = lead_agent.run_sync(
+                user_prompt,
+                message_history=message_history,
+                usage=budget.usage,
+                usage_limits=budget.research_limits,
+            )
+            for msg in result.new_messages():
+                if isinstance(msg, ModelResponse):
+                    budget.charge_response(config.model.lead, msg.usage)
+            budget.enforce_configured_spend(report=False)
+        else:
+            result = lead_agent.run_sync(user_prompt, message_history=message_history)
         message_history = result.all_messages()
         output = result.output
 
         if isinstance(output, ClarifyingQuestion):
             if auto:
                 clarifications += 1
-                console.print(f"[dim]Lead agent asked (no human available): {output.question}[/]")
+                console.print(f"[dim]Lead agent asked (no human available): {rich_escape(output.question)}[/]")
                 if clarifications > AUTO_MAX_CLARIFICATIONS:
                     console.print(
                         "[yellow]Auto mode: too many clarifying questions — proceeding directly "
@@ -88,8 +120,8 @@ def run_scoping(
                 user_prompt = AUTO_FALLBACK_PROMPT
                 continue
 
-            console.print(f"[bold cyan]Lead agent:[/] {output.question}")
-            user_prompt = console.input("[bold green]You:[/] ")
+            console.print(f"[bold cyan]Lead agent:[/] {rich_escape(output.question)}")
+            user_prompt = _read_input(console, "[bold green]You:[/] ")
             continue
 
         # output is a BriefDraft — confirm with the human before research starts (skipped in auto mode).
@@ -103,8 +135,9 @@ def run_scoping(
                 breadth_budget=config.budgets.breadth_budget,
             )
 
-        answer = console.input(
-            "[bold yellow]Proceed with this brief? \\[Y/n, or type a revision][/] "
+        answer = _read_input(
+            console,
+            "[bold yellow]Proceed with this brief? \\[Y/n, or type a revision][/] ",
         ).strip()
         if answer.lower() in ("", "y", "yes"):
             return ResearchBrief.from_draft(

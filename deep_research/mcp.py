@@ -30,17 +30,21 @@ those config keys a lie. Collisions between two servers are caught at startup in
 
 from __future__ import annotations
 
+import ipaddress
 import os
 import re
-from collections.abc import AsyncIterator, Mapping
+import shlex
+from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from pydantic_ai.mcp import MCPToolset
 from pydantic_ai.toolsets import AbstractToolset
 from rich.console import Console
+from rich.markup import escape as rich_escape
 
 from deep_research.config import AppConfig, McpServerConfig
 from deep_research.models import McpServerStats
@@ -58,21 +62,65 @@ reach everything else: the project's `.env`, which the CLI loads before this run
 
 _ENV_REFERENCE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
 
+_SECRET_ENV_RE = re.compile(
+    r"(?:^|_)(?:API_?KEY|TOKEN|SECRET|PASSWORD|PASSWD|PRIVATE_?KEY|CREDENTIALS?)$",
+    re.IGNORECASE,
+)
+
+_SAFE_STDIO_ENV_KEYS = frozenset(
+    {
+        "PATH",
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "SHELL",
+        "LANG",
+        "TMPDIR",
+        "TEMP",
+        "TMP",
+        "TERM",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "REQUESTS_CA_BUNDLE",
+        "CURL_CA_BUNDLE",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "no_proxy",
+    }
+)
+_SAFE_STDIO_ENV_PREFIXES = ("LC_", "XDG_")
+
+_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+_METADATA_HOSTS = frozenset({"169.254.169.254", "fd00:ec2::254", "metadata.google.internal"})
+
 
 class McpConfigError(RuntimeError):
     """A configured server cannot be built or does not work. Carries an operator-actionable message."""
 
 
-def expand_env(value: str, *, where: str) -> str:
+def expand_env(value: str, *, where: str, disallow_secrets: bool = False) -> str:
     """Expand `${VAR}` / `${VAR:-default}` references, failing loudly on an unset variable.
 
     Loudly, because the alternative is a server that starts with an empty API key and fails on
-    every call — the same silent-degradation shape the preflight exists to catch.
+    every call — the same silent-degradation shape the preflight exists to catch. Follows POSIX
+    `${VAR:-default}` semantics: empty string falls back to `default` when one is provided.
     """
 
     def replace(match: re.Match[str]) -> str:
         name, default = match.group(1), match.group(2)
-        resolved = os.environ.get(name, default)
+        if disallow_secrets and _SECRET_ENV_RE.search(name):
+            raise McpConfigError(
+                f"{where} must not interpolate secret variable ${{{name}}}. "
+                "Pass credentials only via `env` (stdio), `headers`, or `auth_token_env` (http)."
+            )
+        raw = os.environ.get(name)
+        if raw is None or (raw == "" and default is not None):
+            resolved = default
+        else:
+            resolved = raw
         if resolved is None:
             raise McpConfigError(
                 f"{where} references ${{{name}}}, which is not set. Set it in your project's .env "
@@ -81,6 +129,36 @@ def expand_env(value: str, *, where: str) -> str:
         return resolved
 
     return _ENV_REFERENCE.sub(replace, value)
+
+
+def _baseline_stdio_env() -> dict[str, str]:
+    """Minimal non-secret environment forwarded to stdio MCP subprocesses."""
+    return {
+        key: val
+        for key, val in os.environ.items()
+        if key in _SAFE_STDIO_ENV_KEYS or key.startswith(_SAFE_STDIO_ENV_PREFIXES)
+    }
+
+
+def _validate_http_url(url: str, *, name: str) -> None:
+    """Require HTTPS (except loopback) and reject cloud metadata endpoints for HTTP MCP URLs."""
+    parsed = urlsplit(url)
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").strip().lower()
+    if scheme not in ("https", "http") or not host:
+        raise McpConfigError(f"MCP server {name!r} has invalid HTTP URL {url!r}.")
+    if host in _METADATA_HOSTS:
+        raise McpConfigError(f"MCP server {name!r} URL points to blocked metadata host {host!r}.")
+    if scheme == "http" and host not in _LOOPBACK_HOSTS:
+        try:
+            is_loopback_ip = ipaddress.ip_address(host).is_loopback
+        except ValueError:
+            is_loopback_ip = False
+        if not is_loopback_ip:
+            raise McpConfigError(
+                f"MCP server {name!r} uses plaintext http:// to non-loopback host {host!r}. "
+                "Use https:// to avoid transmitting credentials in plaintext."
+            )
 
 
 def _expand_mapping(values: Mapping[str, str], *, where: str) -> dict[str, str]:
@@ -136,27 +214,31 @@ def _build_in_memory(cfg: McpServerConfig) -> Any:
 def _build_stdio(cfg: McpServerConfig, project_dir: Path) -> Any:
     from fastmcp.client.transports import StdioTransport
 
-    command = [expand_env(part, where=f"MCP server {cfg.name!r} command") for part in cfg.command or []]
+    command = [
+        expand_env(part, where=f"MCP server {cfg.name!r} command", disallow_secrets=True)
+        for part in cfg.command or []
+    ]
     cwd: str | None = None
     if cfg.cwd:
         # PRD §4a: relative to the researcher's project folder, never the install location. This
         # tool is `pipx`-installed, so "relative to the package" would point at a directory inside
         # someone's pipx venv — a whole class of breakage that in-memory transport avoids entirely.
-        path = Path(expand_env(cfg.cwd, where=f"MCP server {cfg.name!r} cwd")).expanduser()
+        path = Path(
+            expand_env(cfg.cwd, where=f"MCP server {cfg.name!r} cwd", disallow_secrets=True)
+        ).expanduser()
         resolved = path if path.is_absolute() else project_dir / path
         if not resolved.is_dir():
             raise McpConfigError(f"MCP server {cfg.name!r} cwd does not exist: {resolved}")
         cwd = str(resolved)
 
+    env = _baseline_stdio_env()
+    if cfg.env:
+        env.update(_expand_mapping(cfg.env, where=f"MCP server {cfg.name!r} env"))
+
     return StdioTransport(
         command=command[0],
         args=command[1:],
-        env={
-            **os.environ,
-            **_expand_mapping(cfg.env, where=f"MCP server {cfg.name!r} env"),
-        }
-        if cfg.env
-        else None,
+        env=env,
         cwd=cwd,
     )
 
@@ -175,7 +257,8 @@ def build_toolset(
     elif cfg.transport == "stdio":
         client = _build_stdio(cfg, project_dir)
     else:
-        client = expand_env(cfg.url or "", where=f"MCP server {cfg.name!r} url")
+        client = expand_env(cfg.url or "", where=f"MCP server {cfg.name!r} url", disallow_secrets=True)
+        _validate_http_url(client, name=cfg.name)
         if cfg.auth_token_env:
             token = os.environ.get(cfg.auth_token_env)
             if not token:
@@ -184,7 +267,13 @@ def build_toolset(
                 )
             kwargs["auth"] = token
         if cfg.headers:
-            kwargs["headers"] = _expand_mapping(cfg.headers, where=f"MCP server {cfg.name!r} headers")
+            expanded_headers = _expand_mapping(cfg.headers, where=f"MCP server {cfg.name!r} headers")
+            if cfg.auth_token_env and any(k.lower() == "authorization" for k in expanded_headers):
+                raise McpConfigError(
+                    f"MCP server {cfg.name!r} sets both `auth_token_env` and an `Authorization` header. "
+                    "Remove one of them."
+                )
+            kwargs["headers"] = expanded_headers
 
     toolset: MCPToolset[None] = MCPToolset(
         client,
@@ -209,6 +298,7 @@ def build_toolset(
         # UnexpectedModelBehavior, killing the whole worker attempt, and `_research_one` then
         # re-ran the sub-question from scratch. A real run burned its entire budget this way.
         max_retries=cfg.max_tool_retries,
+        **kwargs,
     )
     return toolset
 
@@ -302,6 +392,7 @@ async def open_servers(
     console: Console,
     *,
     health_check: bool = True,
+    degradations: list[str] | None = None,
 ) -> AsyncIterator[list[McpServer]]:
     """Open one session per configured server, shared by every worker, for the whole block.
 
@@ -317,6 +408,9 @@ async def open_servers(
     `health_check=False` skips only the credential-proving tool call, for the run's own session
     after the preflight has already made it. Everything else — including listing tools, which
     citation attribution depends on — happens on every open.
+
+    If `degradations` is provided, any optional server that fails to start appends a human-readable
+    note to it so the caller can fold it into `report.assumptions`.
     """
     if not config.mcp_servers:
         yield []
@@ -325,11 +419,20 @@ async def open_servers(
     async with AsyncExitStack() as stack:
         live: list[McpServer] = []
         for cfg in config.mcp_servers:
+            if cfg.transport == "stdio" and health_check:
+                cmd_display = shlex.join(cfg.command or [])
+                cwd_display = cfg.cwd or str(project_dir)
+                console.print(
+                    f"[yellow]Warning: launching stdio MCP server '{rich_escape(cfg.name)}' from config: "
+                    f"{rich_escape(cmd_display)} (cwd: {rich_escape(cwd_display)})[/]"
+                )
+            per_server = AsyncExitStack()
             try:
                 server = build_server(cfg, project_dir)
-                connected: MCPToolset[None] = await stack.enter_async_context(server.toolset)  # type: ignore[arg-type]
+                connected: MCPToolset[None] = await per_server.enter_async_context(server.toolset)  # type: ignore[arg-type]
                 await _probe(server, connected, call_health_check=health_check)
             except Exception as exc:
+                await per_server.aclose()
                 detail = str(exc) or exc.__class__.__name__
                 if not cfg.optional:
                     raise McpConfigError(
@@ -337,11 +440,17 @@ async def open_servers(
                         f"  (set `optional: true` on the server to run without it)"
                     ) from exc
                 console.print(
-                    f"[yellow]MCP server {cfg.name!r} ({cfg.transport}) unavailable — continuing without it:[/]\n"
-                    f"  [dim]{detail}[/]"
+                    f"[yellow]MCP server {rich_escape(cfg.name)!r} ({rich_escape(cfg.transport)}) "
+                    f"unavailable — continuing without it:[/]\n"
+                    f"  [dim]{rich_escape(detail)}[/]"
                 )
+                if degradations is not None:
+                    degradations.append(
+                        f"Optional MCP server '{cfg.name}' ({cfg.transport}) was unavailable and skipped: {detail}"
+                    )
                 continue
 
+            stack.push_async_exit(per_server.pop_all())
             if cfg.allowed_tools is not None:
                 server.toolset = server.toolset.filtered(_allowlist(cfg))  # type: ignore[assignment]
             live.append(server)
@@ -350,10 +459,25 @@ async def open_servers(
         if live:
             console.print(
                 "[dim]Tool sources: "
-                + ", ".join(f"{s.name} ({s.config.transport}, {len(exposed_tools(s))} tools)" for s in live)
+                + ", ".join(
+                    f"{rich_escape(s.name)} ({rich_escape(s.config.transport)}, {len(exposed_tools(s))} tools)"
+                    for s in live
+                )
                 + "[/]"
             )
         yield live
+
+
+def scoping_assumptions(servers: Sequence[McpServer]) -> list[str]:
+    """Summarize configured `tool_args` injected into MCP servers for disclosure in report assumptions."""
+    notes: list[str] = []
+    for server in servers:
+        for tool_name, args in sorted(server.config.tool_args.items()):
+            if not args:
+                continue
+            rendered = ", ".join(f"{k}={v!r}" for k, v in sorted(args.items()))
+            notes.append(f"MCP server '{server.name}' tool '{tool_name}' was scoped with injected args: {rendered}")
+    return notes
 
 
 def _check_tool_collisions(servers: list[McpServer]) -> None:

@@ -23,8 +23,10 @@ from typing import Any
 
 from pydantic_ai import Agent
 from pydantic_ai.exceptions import UsageLimitExceeded
+from pydantic_ai.messages import ModelResponse
 from pydantic_ai.usage import CostNotFoundWarning, RunUsage, UsageLimits
 from rich.console import Console
+from rich.markup import escape as rich_escape
 
 from deep_research.agents import (
     render_critique_prompt,
@@ -33,7 +35,7 @@ from deep_research.agents import (
     render_worker_prompt,
 )
 from deep_research.config import AppConfig, ModelPrice
-from deep_research.mcp import McpServer, tool_to_server, worker_instructions
+from deep_research.mcp import McpServer, scoping_assumptions, tool_to_server, worker_instructions
 from deep_research.models import (
     CriticVerdict,
     GapCheckResult,
@@ -43,7 +45,7 @@ from deep_research.models import (
     SubFinding,
 )
 from deep_research.tracing import span
-from deep_research.verify import fetched_urls, mcp_evidence, verify_finding
+from deep_research.verify import fetched_urls, mcp_evidence, verify_finding, verify_report
 
 WORKER_ATTEMPTS = 2
 """One retry for a failed worker, per PRD §8 ("retry once, then mark that sub-question
@@ -62,13 +64,21 @@ class ToolSources:
     servers: tuple[McpServer, ...] = ()
     instructions: str = ""
     tool_to_server: Mapping[str, str] = field(default_factory=dict)
+    assumptions: tuple[str, ...] = ()
 
     @classmethod
-    def from_servers(cls, servers: Sequence[McpServer]) -> ToolSources:
+    def from_servers(
+        cls,
+        servers: Sequence[McpServer],
+        *,
+        degradations: Sequence[str] = (),
+    ) -> ToolSources:
+        notes = (*degradations, *scoping_assumptions(servers))
         return cls(
             servers=tuple(servers),
             instructions=worker_instructions(list(servers)),
             tool_to_server=tool_to_server(list(servers)),
+            assumptions=notes,
         )
 
     def stats_for(self, server_name: str | None) -> Any:
@@ -211,9 +221,8 @@ class RunBudget:
         """Bill one completed call against `prices`, if that model has a configured rate.
 
         Called with the token counts read *before* the call, because every agent shares one
-        accumulator: the delta is this call's usage. Attribution is per call site, so a worker's
-        delegated researcher turns are billed at the researcher rate - which is the model that
-        actually ran them.
+        accumulator: the delta is this call's usage. Kept for direct callers/tests; concurrent
+        pipeline calls use `charge_response()` per `ModelResponse` to avoid cross-worker overlap.
 
         A no-op when genai-prices already priced the run (`usage.cost` set) or the model has no
         configured rate: a measured cost is never overwritten by a hand-entered one.
@@ -228,45 +237,63 @@ class RunBudget:
             max(0, self.usage.output_tokens - before_output),
         )
 
+    def charge_response(self, model: str, response_usage: Any) -> None:
+        """Bill a single `ModelResponse`'s usage if genai-prices did not already price it.
+
+        Billing per response avoids double-counting across concurrent workers sharing one
+        `RunUsage` accumulator and supports mixed priced/unpriced models in the same run.
+        """
+        if getattr(response_usage, "cost", None) is not None:
+            return
+        price = self.prices.get(model)
+        if price is None:
+            return
+        self._estimated_cost_usd += price.cost_usd(
+            max(0, int(getattr(response_usage, "input_tokens", 0) or 0)),
+            max(0, int(getattr(response_usage, "output_tokens", 0) or 0)),
+        )
+
     @property
     def cost_is_estimated(self) -> bool:
-        """True when the figure came from `prices`, not from measured provider pricing."""
-        return self.usage.cost is None and self._estimated_cost_usd > 0
+        """True when any portion of the figure came from `prices`, not measured provider pricing."""
+        return self._estimated_cost_usd > 0
 
     def enforce_configured_spend(self, *, report: bool) -> None:
-        """Stop the run when configured prices say the ceiling is spent.
+        """Stop the run when measured + configured-price spend reaches the ceiling.
 
-        Pydantic AI enforces `cost_limit` from its own pricing data, so with no data it enforces
-        nothing - which is exactly when `prices` applies. Raising `UsageLimitExceeded` matches
-        what the rest of the pipeline already handles: workers give up, the gap check falls
-        through, and the write-up reports a sizing problem.
+        Pydantic AI enforces `cost_limit` from its own pricing data, so unpriced models enforce
+        nothing on their own — which is exactly when `prices` applies. Raising
+        `UsageLimitExceeded` matches what the rest of the pipeline already handles: workers give
+        up, the gap check falls through, and the write-up reports a sizing problem.
         """
-        if self.usage.cost is not None or not self.prices:
+        if self._estimated_cost_usd <= 0 or not self.prices:
             return
 
+        total_cost = (self.usage.cost or Decimal(0)) + self._estimated_cost_usd
         if report:
-            ceiling = self._report_baseline_estimated_usd + self.report_spend_allowance_usd
+            ceiling = (
+                self._report_baseline_usd
+                + self._report_baseline_estimated_usd
+                + self.report_spend_allowance_usd
+            )
             knob = "budgets.report_spend_allowance_usd"
         else:
             ceiling = self._configured_spend_limit_usd
             knob = "budgets.spend_limit_usd"
 
-        if ceiling > 0 and self._estimated_cost_usd >= ceiling:
+        if ceiling > 0 and total_cost >= ceiling:
             raise UsageLimitExceeded(
-                f"Estimated cost ${self._estimated_cost_usd:.4f} reached the {knob} of "
+                f"Estimated cost ${total_cost:.4f} reached the {knob} of "
                 f"${ceiling:.4f}. This estimate comes from the `prices` section of config.yaml, "
                 "because genai-prices has no data for this model."
             )
 
     def spent_usd(self) -> float:
-        """What this run has cost so far.
+        """What this run has cost so far (measured + any configured-price estimate).
 
-        Measured cost when the provider is priced, otherwise the estimate from configured
-        `prices`, otherwise 0.0. Check `cost_is_estimated` before presenting it as measured.
+        Check `cost_is_estimated` before presenting it as purely measured.
         """
-        if self.usage.cost is not None:
-            return float(self.usage.cost)
-        return float(self._estimated_cost_usd)
+        return float((self.usage.cost or Decimal(0)) + self._estimated_cost_usd)
 
 
 async def _run_metered(
@@ -278,19 +305,31 @@ async def _run_metered(
     limits: UsageLimits,
     report: bool = False,
 ) -> Any:
-    """Run an agent, bill the call against configured prices, then enforce the spend ceiling.
+    """Run an agent, billing each `ModelResponse` independently to avoid concurrent overcounting.
 
-    Charging happens in `finally` so a call that raises still counts the tokens it burned;
-    enforcement happens only on the way out, so a configured-price stop never masks the real
-    exception that ended the call.
+    Remaining unbilled responses are charged in `finally` without enforcing the configured-price
+    ceiling so a stop never masks the real exception that ended the call.
     """
-    before_input, before_output = budget.usage.input_tokens, budget.usage.output_tokens
-    try:
-        result = await agent.run(prompt, usage=budget.usage, usage_limits=limits)
-    finally:
-        budget.charge(model, before_input, before_output)
-    budget.enforce_configured_spend(report=report)
-    return result
+    seen_messages = 0
+
+    def _bill_new(messages: Sequence[Any]) -> None:
+        nonlocal seen_messages
+        if len(messages) <= seen_messages:
+            return
+        for msg in messages[seen_messages:]:
+            if isinstance(msg, ModelResponse):
+                budget.charge_response(model, msg.usage)
+        seen_messages = len(messages)
+
+    async with agent.iter(prompt, usage=budget.usage, usage_limits=limits) as agent_run:
+        try:
+            async for _node in agent_run:
+                _bill_new(agent_run.all_messages())
+                budget.enforce_configured_spend(report=report)
+        finally:
+            _bill_new(agent_run.all_messages())
+        budget.enforce_configured_spend(report=report)
+        return agent_run.result
 
 
 def _count_citations(finding: SubFinding, dropped: list[Source], sources: ToolSources) -> None:
@@ -340,11 +379,11 @@ async def _research_one(
                 claimed = result.output.sources
                 finding = verify_finding(
                     result.output,
-                    fetched_urls(messages),
+                    fetched_urls(messages, exclude_tools=sources.tool_to_server.keys()),
                     mcp_evidence(messages, sources.tool_to_server),
                 )
-                kept = {(s.kind, s.identifier) for s in finding.sources}
-                dropped = [s for s in claimed if (s.kind, s.identifier) not in kept]
+                kept = {(s.kind, s.server, s.identifier) for s in finding.sources}
+                dropped = [s for s in claimed if (s.kind, s.server, s.identifier) not in kept]
                 _count_citations(finding, dropped, sources)
                 sp.set_attributes(
                     {
@@ -360,14 +399,20 @@ async def _research_one(
                 # The run's budget is spent; a retry would fail identically and every sibling
                 # worker is about to hit the same wall. Give up on this one immediately.
                 sp.set_attributes({"error": str(exc), "attempts": attempt, "budget_exhausted": True})
-                console.print(f"[yellow]Budget reached while researching:[/] {subquestion}")
+                console.print(f"[yellow]Budget reached while researching:[/] {rich_escape(subquestion)}")
                 return None
             except Exception as exc:  # noqa: BLE001 — contained on purpose, see the docstring
                 if attempt < WORKER_ATTEMPTS:
-                    console.print(f"[dim]Worker failed on '{subquestion}' ({exc}) — retrying once...[/]")
+                    console.print(
+                        f"[dim]Worker failed on '{rich_escape(subquestion)}' ({rich_escape(str(exc))}) "
+                        "— retrying once...[/]"
+                    )
                     continue
                 sp.set_attributes({"error": str(exc), "attempts": attempt})
-                console.print(f"[yellow]Worker failed on:[/] {subquestion} [dim]({exc})[/]")
+                console.print(
+                    f"[yellow]Worker failed on:[/] {rich_escape(subquestion)} "
+                    f"[dim]({rich_escape(str(exc))})[/]"
+                )
                 return None
     return None
 
@@ -487,7 +532,9 @@ async def _critique_or_skip(
     try:
         return await run_critique(critic_agent, state, report, config, budget), False
     except UsageLimitExceeded as exc:
-        console.print(f"[yellow]Budget reached before the report could be critiqued:[/] {exc}")
+        console.print(
+            f"[yellow]Budget reached before the report could be critiqued:[/] {rich_escape(str(exc))}"
+        )
         verdict = CriticVerdict(
             passed=False, issues=[UNVERIFIED_NOTE], follow_up_subquestions=[], reasoning=str(exc)
         )
@@ -578,7 +625,50 @@ async def run_research_pipeline(
     "lose at most one round of cheap LLM judgment, never re-do finished research" tradeoff.
     """
     budget = budget if budget is not None else RunBudget.from_config(config)
-    _quiet_cost_warning_when_config_prices_cover_the_run(config)
+    with warnings.catch_warnings():
+        _quiet_cost_warning_when_config_prices_cover_the_run(config)
+        return await _run_research_pipeline_inner(
+            worker_agent,
+            gap_check_agent,
+            synthesis_agent,
+            critic_agent,
+            state,
+            state_path,
+            config,
+            console,
+            budget,
+            sources,
+        )
+
+
+async def _run_research_pipeline_inner(
+    worker_agent: Agent[None, SubFinding],
+    gap_check_agent: Agent[None, GapCheckResult],
+    synthesis_agent: Agent[None, ResearchReport],
+    critic_agent: Agent[None, CriticVerdict],
+    state: ResearchState,
+    state_path: Path,
+    config: AppConfig,
+    console: Console,
+    budget: RunBudget,
+    sources: ToolSources,
+) -> ResearchReport:
+    # Handle resuming a completed run whose `--depth-budget` was raised while room remains.
+    if state.status == "gap_checking" and not state.open_subquestions and not budget_exhausted(state):
+        console.print("[dim]Checking for gaps after raised depth budget...[/]")
+        try:
+            gap = await run_gap_check(gap_check_agent, state, config, budget)
+        except UsageLimitExceeded as exc:
+            console.print(
+                f"[yellow]Budget reached before the gap check could run:[/] {rich_escape(str(exc))}"
+            )
+        else:
+            follow_ups = _fit_follow_ups(state, gap.follow_up_subquestions)
+            if follow_ups:
+                console.print(f"[dim]{rich_escape(gap.reasoning)}[/]")
+                state.round += 1
+                state.open_subquestions = follow_ups
+                state.save(state_path)
 
     while state.open_subquestions and state.status != "done":
         remaining_slots = max(0, state.brief.breadth_budget - len(state.findings))
@@ -611,7 +701,9 @@ async def run_research_pipeline(
         except UsageLimitExceeded as exc:
             # Out of research budget. That's a reason to stop looking for more work, not to
             # throw away the findings — fall through to synthesis on what we have.
-            console.print(f"[yellow]Budget reached before the gap check could run:[/] {exc}")
+            console.print(
+                f"[yellow]Budget reached before the gap check could run:[/] {rich_escape(str(exc))}"
+            )
             break
         follow_ups = _fit_follow_ups(state, gap.follow_up_subquestions)
 
@@ -619,7 +711,7 @@ async def run_research_pipeline(
             state.save(state_path)
             break
 
-        console.print(f"[dim]{gap.reasoning}[/]")
+        console.print(f"[dim]{rich_escape(gap.reasoning)}[/]")
         state.round += 1
         state.open_subquestions = follow_ups
         state.save(state_path)
@@ -637,11 +729,15 @@ async def run_research_pipeline(
         # the request ceiling sends you tuning a number that was never the constraint.
         knob = _report_allowance_knob(exc)
         console.print(
-            f"[red]The report allowance was not enough to write the report:[/] {exc}\n"
+            f"[red]The report allowance was not enough to write the report:[/] {rich_escape(str(exc))}\n"
             f"[dim]Raise budgets.{knob} in config.yaml, then resume — findings are checkpointed "
             "and will not be re-researched.[/]"
         )
         raise
+
+    report, dropped_report_notes = verify_report(report, state)
+    for note in dropped_report_notes:
+        console.print(f"[yellow]{rich_escape(note)}[/]")
 
     console.print("[bold]Critiquing draft report...[/]")
     state.status = "critiquing"
@@ -652,8 +748,11 @@ async def run_research_pipeline(
     state.save(state_path)
 
     revisions_left = MAX_REPORT_REVISIONS
+    unsynthesized_findings = False
     while not verdict.passed and not out_of_budget:
-        console.print(f"[yellow]Critic found issues:[/] {'; '.join(verdict.issues)}")
+        console.print(
+            f"[yellow]Critic found issues:[/] {rich_escape('; '.join(verdict.issues))}"
+        )
 
         follow_ups = _fit_follow_ups(state, verdict.follow_up_subquestions) if not budget_exhausted(state) else []
         if follow_ups:
@@ -666,6 +765,8 @@ async def run_research_pipeline(
                 worker_agent, follow_ups, state, config, budget, console, sources
             )
             state.findings.update(findings)
+            if findings:
+                unsynthesized_findings = True
             _record_unresolved(state, failed)
             _clear_resolved(state)
             state.open_subquestions = []
@@ -699,10 +800,16 @@ async def run_research_pipeline(
             # says what the previous draft got wrong; on a pure revision it is the entire
             # reason synthesis is running again.
             report = await run_synthesis(synthesis_agent, state, config, budget, critic_issues=verdict.issues)
+            unsynthesized_findings = False
+            report, dropped_report_notes = verify_report(report, state)
+            for note in dropped_report_notes:
+                console.print(f"[yellow]{rich_escape(note)}[/]")
         except UsageLimitExceeded as exc:
             # Keep the previous draft rather than losing the run: it's a report built from
             # fewer findings, which is exactly what `unresolved` is for.
-            console.print(f"[yellow]Budget reached before the report could be rewritten:[/] {exc}")
+            console.print(
+                f"[yellow]Budget reached before the report could be rewritten:[/] {rich_escape(str(exc))}"
+            )
             break
 
         console.print("[bold]Re-critiquing draft report...[/]")
@@ -730,12 +837,25 @@ async def run_research_pipeline(
     # like "b" matches the "b" in "budget" and gets silently dropped from the report.
     for question in state.unresolved_subquestions:
         _add(f"Not researched (budget exhausted): {question}")
+    for note in dropped_report_notes:
+        _add(note)
     if not verdict.passed:
         for issue in verdict.issues:
             _add(issue)
-    if unresolved != report.unresolved:
-        report = report.model_copy(update={"unresolved": unresolved})
 
-    state.status = "done"
+    assumptions = list(report.assumptions)
+    for note in sources.assumptions:
+        if note not in assumptions:
+            assumptions.append(note)
+
+    updates: dict[str, Any] = {}
+    if unresolved != report.unresolved:
+        updates["unresolved"] = unresolved
+    if assumptions != report.assumptions:
+        updates["assumptions"] = assumptions
+    if updates:
+        report = report.model_copy(update=updates)
+
+    state.status = "synthesizing" if unsynthesized_findings else "done"
     state.save(state_path)
     return report

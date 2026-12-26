@@ -162,3 +162,23 @@ def test_package_version_comes_from_installed_metadata() -> None:
 
     assert deep_research.__version__ != "0.0.0+unknown", "package metadata should be readable"
     assert deep_research.__version__[0].isdigit()
+
+
+def test_render_markdown_sanitizes_unsafe_web_urls_and_brackets() -> None:
+    bad = Source(kind="web", identifier="javascript:alert(1)", title="Evil [link]", quoted_snippet="q\nline2")
+    rendered = bad.render_markdown()
+    assert "](" not in rendered
+    assert r"Evil \[link\]" in rendered
+    assert "\n" not in rendered
+
+    parens = Source(kind="web", identifier="https://example.com/a(b)", title="T", quoted_snippet="s")
+    assert "https://example.com/a%28b%29" in parens.render_markdown()
+
+
+def test_state_save_sets_owner_only_permissions(tmp_path: Path) -> None:
+    import stat
+
+    path = tmp_path / "secret-state.json"
+    make_state().save(path)
+    mode = stat.S_IMODE(path.stat().st_mode)
+    assert mode == 0o600

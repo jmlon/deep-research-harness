@@ -72,3 +72,47 @@ def test_fully_verified_finding_is_returned_untouched() -> None:
 def test_finding_with_no_sources_is_left_alone() -> None:
     finding = finding_citing()
     assert verify_finding(finding, set()).contradictions == []
+
+
+def test_dropping_all_sources_downgrades_confidence_to_low() -> None:
+    finding = finding_citing(OTHER)
+    assert finding.confidence == "high"
+    verified = verify_finding(finding, set())
+    assert verified.sources == []
+    assert verified.confidence == "low"
+
+
+def test_url_normalization_matches_fragment_and_trailing_slash() -> None:
+    finding = finding_citing("https://example.com/doc#section-2", "https://example.com/doc/")
+    verified = verify_finding(finding, {"https://example.com/doc"})
+    assert len(verified.sources) == 2
+
+
+def test_fetched_urls_excludes_mcp_tools() -> None:
+    history = local_fetch_history(URL)
+    assert fetched_urls(history, exclude_tools={"web_fetch"}) == set()
+
+
+def test_verify_report_strips_citations_missing_from_findings() -> None:
+    from deep_research.models import ReportSection, ResearchBrief, ResearchReport, ResearchState, Source
+    from deep_research.verify import verify_report
+
+    brief = ResearchBrief(question="Q?", subquestions=["a"], depth_budget=1, breadth_budget=2)
+    state = ResearchState(brief=brief, findings={"a": finding_citing(URL)})
+    report = ResearchReport(
+        question="Q?",
+        summary="s",
+        sections=[
+            ReportSection(
+                heading="Sec",
+                content="Body",
+                sources=[
+                    Source(kind="web", identifier=URL, title="Real", quoted_snippet="q"),
+                    Source(kind="web", identifier=OTHER, title="Fake", quoted_snippet="q"),
+                ],
+            )
+        ],
+    )
+    verified, notes = verify_report(report, state)
+    assert [s.identifier for s in verified.sections[0].sources] == [URL]
+    assert len(notes) == 1 and OTHER in notes[0]

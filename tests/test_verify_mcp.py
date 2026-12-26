@@ -111,3 +111,21 @@ def test_short_identifier_is_refused_rather_than_matched_loosely() -> None:
 
     verified = verify_finding(finding, fetched_urls(history), mcp_evidence(history, TOOLS))
     assert verified.sources == [], "a 2-character identifier is not evidence of anything"
+
+
+def test_generic_json_token_is_refused_as_mcp_identifier() -> None:
+    """JSON structural words like 'items' or 'true' must never verify as item IDs."""
+    history = mcp_call_history("search_items", {"items": [{"key": KEY}], "ok": True})
+    finding = finding_citing(mcp=[("zotero", "items"), ("zotero", "true")])
+
+    verified = verify_finding(finding, fetched_urls(history), mcp_evidence(history, TOOLS))
+    assert verified.sources == []
+
+
+def test_mcp_identifier_requires_token_boundaries() -> None:
+    """A prefix of a real key (e.g. ABC1234 inside ABC12345) must not match."""
+    history = mcp_call_history("search_items", {"items": [{"key": "ABC12345"}]})
+    finding = finding_citing(mcp=[("zotero", "ABC1234")])
+
+    verified = verify_finding(finding, fetched_urls(history), mcp_evidence(history, TOOLS))
+    assert verified.sources == []

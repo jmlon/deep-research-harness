@@ -355,3 +355,84 @@ def test_no_dotenv_anywhere_is_not_an_error(tmp_path: Path, monkeypatch: pytest.
     """Keys exported in the shell are a valid setup; a missing .env must not raise."""
     monkeypatch.chdir(tmp_path)
     assert cli.load_project_dotenv() is None
+
+
+def test_dotenv_does_not_traverse_to_parent_directory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Avoid accidentally loading unrelated secrets from an ancestor directory."""
+    (tmp_path / ".env").write_text("DEEP_RESEARCH_PARENT_SECRET=should_not_load\n")
+    child = tmp_path / "project"
+    child.mkdir()
+    monkeypatch.delenv("DEEP_RESEARCH_PARENT_SECRET", raising=False)
+    monkeypatch.chdir(child)
+
+    assert cli.load_project_dotenv() is None
+    assert "DEEP_RESEARCH_PARENT_SECRET" not in os.environ
+
+
+def test_requeue_unresolved_preserves_existing_open_subquestions(finished_state: Path) -> None:
+    state = ResearchState.load(finished_state)
+    state.brief.breadth_budget = 8
+    state.open_subquestions = ["already-queued"]
+
+    cli._requeue_unresolved(state, Console(quiet=True))
+    assert state.open_subquestions[0] == "already-queued"
+    assert "s3" in state.open_subquestions
+
+
+def test_print_spend_reports_zero_cost_when_priced(config: AppConfig) -> None:
+    from decimal import Decimal
+
+    from pydantic_ai.usage import RunUsage
+
+    from deep_research.research import RunBudget
+
+    budget = RunBudget(usage=RunUsage(cost=Decimal(0), requests=1))
+    console = Console(record=True, width=200)
+    cli._print_spend(budget, config, console)
+    out = console.export_text()
+    assert "$0.0000" in out
+    assert "not priced" not in out
+
+
+def test_invalid_cli_budget_overrides_are_rejected(config: AppConfig) -> None:
+    for overrides in (
+        {"breadth_budget": 0, "depth_budget": None, "spend_limit_usd": None},
+        {"breadth_budget": None, "depth_budget": -1, "spend_limit_usd": None},
+        {"breadth_budget": None, "depth_budget": None, "spend_limit_usd": 0.0},
+    ):
+        with pytest.raises(ValueError):
+            cli._apply_overrides(config, argparse.Namespace(**overrides))
+
+
+def test_stats_skips_malformed_lines_and_shows_ratios(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    metrics = RunMetrics(
+        timestamp="20260101T000000Z",
+        question="Q?",
+        initial_subquestions=2,
+        total_findings=2,
+        rounds_used=1,
+        critic_rounds=1,
+        critic_passed_first_try=True,
+        budget_exhausted=False,
+        unresolved_count=0,
+        duration_seconds=10.0,
+        input_tokens=10_000,
+        output_tokens=1_000,
+        cache_read_tokens=5_000,
+        requests=4,
+        tool_calls=6,
+    )
+    metrics_dir = tmp_path / ".deep_research"
+    metrics_dir.mkdir()
+    (metrics_dir / "metrics.jsonl").write_text("{corrupt\n" + metrics.model_dump_json() + "\n")
+    monkeypatch.chdir(tmp_path)
+
+    console = Console(record=True, width=200)
+    monkeypatch.setattr(cli, "Console", lambda *a, **k: console)
+    assert cli.cmd_stats(argparse.Namespace(config=None)) == 0
+    out = console.export_text()
+    assert "Skipped 1 malformed" in out
+    assert "10.0:1" in out
+    assert "50.0%" in out

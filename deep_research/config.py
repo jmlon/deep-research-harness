@@ -84,7 +84,7 @@ class ModelPrice(StrictModel):
 
 
 class SearchConfig(StrictModel):
-    backend: str = "duckduckgo"
+    backend: Literal["duckduckgo"] = "duckduckgo"
 
 
 def _is_set(model: BaseModel, key: str) -> bool:
@@ -213,11 +213,11 @@ class McpServerConfig(StrictModel):
 
 
 class BudgetsConfig(StrictModel):
-    breadth_budget: int = 8
-    depth_budget: int = 2
-    worker_concurrency: int = 4
-    spend_limit_usd: float = 5.0
-    total_tokens_limit: int = 1_500_000
+    breadth_budget: int = Field(default=8, ge=1)
+    depth_budget: int = Field(default=2, ge=0)
+    worker_concurrency: int = Field(default=4, ge=1)
+    spend_limit_usd: float = Field(default=5.0, gt=0)
+    total_tokens_limit: int = Field(default=1_500_000, gt=0)
 
     request_limit: int = Field(
         default=300,

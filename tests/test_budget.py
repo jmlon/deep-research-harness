@@ -284,3 +284,67 @@ def test_cost_warning_is_quieted_only_when_config_prices_cover_every_role() -> N
             config_with_prices("p:lead", "p:worker", "p:critic")
         )
         assert warnings.filters, "a fully covered run silences pure noise"
+
+
+@pytest.mark.anyio
+async def test_concurrent_metered_calls_bill_each_worker_once() -> None:
+    """4 concurrent workers sharing one RunUsage must NOT multiply-bill each other's tokens."""
+    import asyncio
+
+    from pydantic_ai import Agent
+    from pydantic_ai.messages import ModelResponse, TextPart
+    from pydantic_ai.models.function import AgentInfo, FunctionModel
+    from pydantic_ai.usage import RequestUsage
+
+    from deep_research.research import _run_metered
+
+    started = asyncio.Event()
+    in_flight = 0
+
+    async def slow_respond(messages: list[object], info: AgentInfo) -> ModelResponse:
+        nonlocal in_flight
+        in_flight += 1
+        if in_flight == 4:
+            started.set()
+        await asyncio.wait_for(started.wait(), timeout=2.0)
+        return ModelResponse(
+            parts=[TextPart("ok")],
+            usage=RequestUsage(input_tokens=100_000, output_tokens=10_000),
+        )
+
+    model = FunctionModel(slow_respond)
+    agent: Agent[None, str] = Agent(model=model)
+    budget = RunBudget(
+        usage=RunUsage(),
+        prices={"openrouter:test": ModelPrice(input_usd_per_1m=1.0, output_usd_per_1m=10.0)},
+        _configured_spend_limit_usd=Decimal("10.00"),
+    )
+    limits = UsageLimits(total_tokens_limit=10_000_000, request_limit=50)
+
+    await asyncio.gather(
+        *[
+            _run_metered(agent, f"q{i}", budget=budget, model="openrouter:test", limits=limits)
+            for i in range(4)
+        ]
+    )
+
+    # Each call is 0.10 in + 0.10 out = $0.20; 4 calls must total $0.80, not ~$3.20.
+    assert budget.spent_usd() == pytest.approx(0.80)
+
+
+def test_mixed_priced_and_unpriced_models_both_accumulate_and_enforce() -> None:
+    """A measured call setting usage.cost must not disable billing for unpriced calls."""
+    from pydantic_ai.usage import RequestUsage
+
+    budget = priced_budget(spend_limit="1.00")
+    # Measured call sets usage.cost = $0.40
+    budget.usage = RunUsage(input_tokens=1_000, output_tokens=100, cost=Decimal("0.40"))
+    budget.charge_response("openai:priced", RequestUsage(input_tokens=1_000, output_tokens=100, cost=Decimal("0.40")))
+
+    # Unpriced call adds $0.70 (total $1.10 >= $1.00 ceiling)
+    budget.charge_response("openrouter:some/new-model", RequestUsage(input_tokens=700_000, output_tokens=0))
+
+    assert budget.cost_is_estimated
+    assert budget.spent_usd() == pytest.approx(1.10)
+    with pytest.raises(UsageLimitExceeded, match="budgets.spend_limit_usd"):
+        budget.enforce_configured_spend(report=False)

@@ -108,7 +108,7 @@ ignored — here the model comes from `config.yaml` or `DEEP_RESEARCH_MODEL*`.
 
 The harness isn't tied to a provider: `model.lead`/`researcher`/`critic` are Pydantic AI model
 strings (`"<provider>:<model-name>"`) and the three roles don't even have to share a provider.
-The bundled default names Anthropic models; to run against something else without editing any
+The bundled default names OpenRouter models; to run against something else without editing any
 file, set `DEEP_RESEARCH_MODEL` (all three roles) or `DEEP_RESEARCH_MODEL_LEAD` /
 `DEEP_RESEARCH_MODEL_RESEARCHER` / `DEEP_RESEARCH_MODEL_CRITIC` (per role, and they win over the
 shared one):
@@ -179,7 +179,7 @@ A finished run can also be re-written without re-paying for its research:
 `deep-research resume --force <state-file>` re-runs synthesis and critique on the findings
 already checkpointed — see "Resuming an interrupted run" below.
 
-`deep-research resume .deep_research/<log_file>.json --breadth-budget 12 --breadth-budget 12` : Re-execute research 
+`deep-research resume .deep_research/<log_file>.json --breadth-budget 12 --depth-budget 4` : Re-execute research
 of questions that were dropped after the budget was exhausted.
 
 
@@ -296,8 +296,8 @@ contained — workers stop, the gap check falls through, and the pipeline writes
 Unknown keys in `config.yaml` are rejected at startup rather than ignored, so a mistyped budget
 fails loudly instead of quietly leaving the default in place.
 
-Note: `mcp_servers` and `search.backend` are present in the config schema for forward
-compatibility but not yet wired up — see PRD §12.
+Note: `search.backend` currently accepts only `"duckduckgo"` (matching the default local search
+fallback); unsupported values are rejected at startup.
 
 ### Researching beyond the web: MCP tool sources
 
@@ -399,6 +399,10 @@ that quietly did nothing would leave the run looking scoped when it isn't.
 
 #### What happens when a server is broken
 
+When a project `config.yaml` configures a `stdio` MCP server, the harness prints a startup warning
+showing the exact command and working directory before launching it, and forwards only a minimal
+non-secret baseline environment plus keys explicitly declared in `env:`.
+
 Every configured server is **probed before the run spends anything**: the session is opened, its
 tool list checked against every name your config references, and `health_check` actually called.
 A failure exits non-zero, naming the server and its transport. This is deliberate — a
@@ -496,7 +500,8 @@ used, whether the critic passed on the first try, whether a budget limit was hit
 deep-research stats
 ```
 
-prints an aggregate table across all recorded runs — useful for judging whether your
+prints an aggregate table across all recorded runs (including **Input:output token ratio** and
+**KV-cache hit rate** once recorded) — useful for judging whether your
 `depth_budget`/`breadth_budget` defaults are well-calibrated (e.g. a low critic first-try-pass
 rate suggests synthesis needs tighter instructions; runs that constantly hit the budget suggest
 raising it).

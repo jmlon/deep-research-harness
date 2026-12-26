@@ -18,12 +18,12 @@ requires-python = ">=3.12"
 #
 # Bounds are set at the next breaking version, not pinned exactly: an installed tool that
 # demands one exact version conflicts with everything else in a shared environment and blocks
-# security fixes. `pydantic-ai-harness` is 0.x, where the *minor* is the breaking position, so
-# its bound is <0.22 rather than <1.
+# security fixes. `pydantic-ai-harness` reached 1.0.0 in lockstep with `pydantic-ai 2.84.0`,
+# so its bound is <2.
 dependencies = [
     "pydantic>=2.11,<3",
     "pydantic-ai>=2.31.0,<3",
-    "pydantic-ai-harness>=0.21.0,<0.22",
+    "pydantic-ai-harness>=1.0.0,<2",
     "pydantic-ai-slim[duckduckgo,web-fetch]>=2.31.0,<3",
     "pyyaml>=6.0.3,<7",
     "python-dotenv>=1.1.0,<2",
@@ -79,6 +79,8 @@ filterwarnings = [
     # TestModel/FunctionModel have no pricing data, so every offline run warns that a USD
     # ceiling can't be enforced. That's an artifact of the fake model, not a finding.
     "ignore::pydantic_ai.usage.CostNotFoundWarning",
+    # FunctionModel has no declared context_window, so CompactionThreshold warns when offline.
+    "ignore:`CompactionThreshold`.*'function.*':UserWarning",
 ]
 
 [tool.uv]

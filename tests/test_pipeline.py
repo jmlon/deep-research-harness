@@ -230,3 +230,121 @@ def test_progress_is_checkpointed_for_resume(brief: BriefFactory, run_pipeline: 
     assert reloaded.status == "done"
     assert set(reloaded.findings) == set(state.findings)
     assert reloaded.unresolved_subquestions == state.unresolved_subquestions
+
+
+def test_synthesis_prompt_includes_verified_sources_and_strips_fake_report_citations(
+    brief: BriefFactory, run_pipeline: PipelineRunner
+) -> None:
+    from pydantic_ai.models.test import TestModel
+
+    synthesis = TestModel(
+        custom_output_args={
+            "question": "Q?",
+            "summary": "summary",
+            "sections": [
+                {
+                    "heading": "H",
+                    "content": "Body",
+                    "sources": [
+                        {
+                            "kind": "web",
+                            "identifier": "https://example.com/invented",
+                            "title": "Fake",
+                            "quoted_snippet": "nope",
+                        }
+                    ],
+                }
+            ],
+            "unresolved": [],
+            "assumptions": [],
+        }
+    )
+    _, report, _ = run_pipeline(brief(subquestions=["a"]), synthesis=synthesis)
+    assert report.sections[0].sources == []
+    assert unresolved_mentioning(report, "https://example.com/invented")
+
+
+def test_synthesis_receives_finding_sources_in_prompt(
+    brief: BriefFactory, run_pipeline: PipelineRunner
+) -> None:
+    from deep_research.models import Source, SubFinding
+
+    seeded = ResearchState(
+        brief=brief(subquestions=["a"]),
+        findings={
+            "a": SubFinding(
+                subquestion="a",
+                answer="verified answer",
+                confidence="high",
+                sources=[
+                    Source(
+                        kind="web",
+                        identifier="https://example.com/real",
+                        title="Real Page",
+                        quoted_snippet="evidence",
+                    )
+                ],
+            )
+        },
+        open_subquestions=[],
+    )
+    synthesis = recording_synthesis_model()
+    state, _, _ = run_pipeline(brief(subquestions=["a"]), state=seeded, synthesis=synthesis)
+    assert "https://example.com/real" in synthesis.calls["prompts"][0]
+    assert "<untrusted_findings>" in synthesis.calls["prompts"][0]
+    assert state.status == "done"
+
+
+def test_tool_source_assumptions_are_merged_into_report(
+    brief: BriefFactory, tmp_path: Path, config, console
+) -> None:
+    import asyncio
+
+    from deep_research.agents import (
+        build_critic_agent,
+        build_gap_check_agent,
+        build_synthesis_agent,
+        build_worker_agent,
+    )
+    from deep_research.research import ToolSources, run_research_pipeline
+
+    st = ResearchState(brief=brief(subquestions=["a"]), open_subquestions=["a"])
+    w = build_worker_agent(config)
+    g = build_gap_check_agent(config)
+    s = build_synthesis_agent(config)
+    c = build_critic_agent(config)
+    sources = ToolSources(assumptions=("Optional MCP server 'zotero' was unavailable.",))
+    with (
+        w.override(model=worker_model()),
+        g.override(model=gap_check_model()),
+        s.override(model=synthesis_model()),
+        c.override(model=critic_model()),
+    ):
+        report = asyncio.run(
+            run_research_pipeline(
+                w, g, s, c, st, tmp_path / "state.json", config, console, sources=sources
+            )
+        )
+    assert "Optional MCP server 'zotero' was unavailable." in report.assumptions
+
+
+def test_resuming_with_gap_checking_status_runs_gap_check(
+    brief: BriefFactory, run_pipeline: PipelineRunner
+) -> None:
+    """When `--depth-budget` is raised on a finished run, status becomes gap_checking."""
+    from deep_research.models import SubFinding
+
+    st = ResearchState(
+        brief=brief(subquestions=["a"], breadth_budget=4, depth_budget=2),
+        findings={"a": SubFinding(subquestion="a", answer="ans", confidence="high")},
+        open_subquestions=[],
+        round=1,
+        status="gap_checking",
+    )
+    state, _, _ = run_pipeline(
+        brief(subquestions=["a"], breadth_budget=4, depth_budget=2),
+        state=st,
+        gap=gap_check_model("follow-up-b"),
+    )
+    assert "follow-up-b" in state.findings
+    assert state.round == 2

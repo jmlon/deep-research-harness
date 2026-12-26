@@ -9,10 +9,28 @@ it rather than take it on trust. `ResearchState` is the handoff and checkpoint a
 
 from __future__ import annotations
 
+import os
+import tempfile
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel, Field, model_validator
+
+
+def _escape_md_text(text: str) -> str:
+    """Escape Markdown link brackets and collapse newlines in untrusted text."""
+    return text.replace("\r", " ").replace("\n", " ").replace("[", r"\[").replace("]", r"\]")
+
+
+def _safe_web_url(url: str) -> str | None:
+    """Return a Markdown-safe http(s) URL, or None if the scheme or whitespace is unsafe."""
+    if any(ch.isspace() for ch in url):
+        return None
+    parsed = urlsplit(url)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        return None
+    return url.replace("(", "%28").replace(")", "%29")
 
 
 class ClarifyingQuestion(BaseModel):
@@ -109,8 +127,14 @@ class Source(BaseModel):
         field would point the reader at a page the worker never read — reintroducing through the
         renderer exactly the failure mode §8 exists to close.
         """
-        cited = f"[{self.title}]({self.identifier})" if self.kind == "web" else f"{self.title} — {self.label()}"
-        return f'{cited} — "{self.quoted_snippet}"'
+        safe_title = _escape_md_text(self.title)
+        safe_snippet = _escape_md_text(self.quoted_snippet)
+        if self.kind == "web":
+            safe_url = _safe_web_url(self.identifier)
+            cited = f"[{safe_title}]({safe_url})" if safe_url else f"{safe_title} ({_escape_md_text(self.identifier)})"
+        else:
+            cited = f"{safe_title} — {self.label()}"
+        return f'{cited} — "{safe_snippet}"'
 
     def label(self) -> str:
         """How this source is named outside a citation line (prompts, critique, logs)."""
@@ -197,7 +221,21 @@ class ResearchState(BaseModel):
 
     def save(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(self.model_dump_json(indent=2))
+        payload = self.model_dump_json(indent=2)
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as tmp_file:
+                tmp_file.write(payload)
+                tmp_file.flush()
+                os.fsync(tmp_file.fileno())
+            os.chmod(tmp_name, 0o600)
+            os.replace(tmp_name, path)
+        except BaseException:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
 
     @classmethod
     def load(cls, path: Path) -> ResearchState:
@@ -289,6 +327,11 @@ class RunMetrics(BaseModel):
         "no pricing data, in which case `total_tokens` is the meaningful figure.",
     )
     total_tokens: int = Field(default=0, description="Tokens the run consumed across every agent call.")
+    input_tokens: int = Field(default=0, description="Input (prompt) tokens consumed across every agent call.")
+    output_tokens: int = Field(default=0, description="Output (completion) tokens consumed across every agent call.")
+    cache_read_tokens: int = Field(default=0, description="Input tokens served from prompt cache.")
+    requests: int = Field(default=0, description="Total model requests made across the run.")
+    tool_calls: int = Field(default=0, description="Total successful tool calls executed across the run.")
     mcp: dict[str, McpServerStats] = Field(
         default_factory=dict,
         description="Per-MCP-server activity, keyed by server name (PRD §11). Empty for a "

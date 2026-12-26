@@ -292,3 +292,54 @@ async def test_no_configured_servers_yields_nothing_and_touches_nothing() -> Non
     config = load_config()
     async with open_servers(config, Path.cwd(), Console(quiet=True)) as servers:
         assert servers == []
+
+
+async def test_optional_server_failure_records_degradation_note(
+    library_config: AppConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    library_config.mcp_servers[0].optional = True
+    monkeypatch.setattr(
+        mcp_module, "_build_in_memory", lambda cfg: (_ for _ in ()).throw(RuntimeError("down"))
+    )
+    degradations: list[str] = []
+    async with open_servers(
+        library_config, Path.cwd(), Console(quiet=True), degradations=degradations
+    ) as servers:
+        assert servers == []
+    assert len(degradations) == 1
+    assert "library" in degradations[0] and "down" in degradations[0]
+
+
+async def test_optional_server_probe_failure_closes_session_immediately(
+    library_config: AppConfig,
+) -> None:
+    """If connect succeeds but _probe fails on an optional server, it must not leak."""
+    library_config.mcp_servers[0].optional = True
+    library_config.mcp_servers[0].health_check = "missing_tool"
+    degradations: list[str] = []
+    async with open_servers(
+        library_config, Path.cwd(), Console(quiet=True), degradations=degradations
+    ) as servers:
+        assert servers == []
+    assert len(degradations) == 1
+    assert "missing_tool" in degradations[0]
+
+
+async def test_stdio_startup_warning_is_printed(tmp_path: Path) -> None:
+    config = load_config()
+    config.mcp_servers = [
+        McpServerConfig(name="local", transport="stdio", command=["nonexistent-mcp-bin"], optional=True)
+    ]
+    console = Console(record=True, width=200)
+    async with open_servers(config, tmp_path, console):
+        pass
+    output = console.export_text()
+    assert "Warning: launching stdio MCP server 'local'" in output
+    assert "nonexistent-mcp-bin" in output
+
+
+async def test_scoping_assumptions_summarizes_tool_args(library_config: AppConfig) -> None:
+    async with open_servers(library_config, Path.cwd(), Console(quiet=True)) as servers:
+        notes = mcp_module.scoping_assumptions(servers)
+    assert any("max_chars=500" in n for n in notes)
+    assert any("limit=3" in n for n in notes)
