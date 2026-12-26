@@ -16,8 +16,9 @@ Then to release 0.1.0:
 
 ```sh
 cd ~/GIT/deep-research-harness
-git tag v0.1.0
-git push origin v0.1.0
+git tag
+git tag v0.2.2
+git push origin v0.2.2
 ```
 
 ## Deploying new releases
