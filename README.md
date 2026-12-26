@@ -242,7 +242,7 @@ and fix it there instead:
 # Prints the price of 1M in + 1M out tokens; LookupError means no data, so USD limits are inert.
 python - <<'PY'
 from genai_prices import calc_price, Usage
-provider, model = "openai", "gpt-4o-mini"        # e.g. "openrouter", "openai/gpt-5.6-luna"
+provider, model = "openai", "gpt-4o-mini"        # e.g. "openrouter", "openai/gpt-6-luna"
 print(calc_price(Usage(input_tokens=1_000_000, output_tokens=1_000_000),
                  model, provider_id=provider).total_price)
 PY
@@ -262,14 +262,14 @@ Rather than wait for the pricing data to catch up, put the model's published rat
 
 ```yaml
 model:
-  lead: "openrouter:openai/gpt-5.6-luna"
-  researcher: "openrouter:openai/gpt-5.6-luna"
-  critic: "openrouter:openai/gpt-5.6-luna"
+  lead: "openrouter:openai/gpt-6-luna"
+  researcher: "openrouter:openai/gpt-6-luna"
+  critic: "openrouter:openai/gpt-6-luna"
 
 prices:
-  "openrouter:openai/gpt-5.6-luna":
-    input_usd_per_1m: 0.20        # copy both numbers straight off the provider's pricing page
-    output_usd_per_1m: 1.20
+  "openrouter:openai/gpt-6-luna":
+    input_usd_per_1m: 0.10        # copy both numbers straight off the provider's pricing page
+    output_usd_per_1m: 0.50
 ```
 
 With that in place `spend_limit_usd` and `report_spend_allowance_usd` are enforced again, and the
