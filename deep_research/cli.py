@@ -56,6 +56,7 @@ from deep_research.research import (
     ToolSources,
     budget_exhausted,
     run_research_pipeline,
+    unresolved_by_priority,
 )
 from deep_research.scoping import ScopingAborted, run_scoping
 from deep_research.tracing import span
@@ -116,7 +117,8 @@ def _print_spend(budget: RunBudget, config: AppConfig, console: Console) -> None
         # would hide that distinction at exactly the moment it matters.
         source = " (estimated from config.yaml `prices`)" if budget.cost_is_estimated else ""
         console.print(f"[dim]Spend: ${spent:.4f}{source} of the ${limit:.2f} run limit "
-                      f"({budget.usage.requests} model requests).[/]")
+                      f"({budget.usage.requests} model requests, "
+                      f"{budget.usage.total_tokens:,} tokens).[/]")
     else:
         # No pricing data for this model — the token ceiling is what actually bounded the run.
         console.print(f"[dim]Spend: not priced for this model; {budget.usage.total_tokens:,} tokens "
@@ -142,7 +144,7 @@ def _record_metrics(
         rounds_used=state.round,
         critic_rounds=state.critic_rounds,
         critic_passed_first_try=state.critic_rounds == 1 and state.critic_passed is True,
-        budget_exhausted=budget_exhausted(state),
+        budget_exhausted=budget_exhausted(state) or budget.exhausted_knob is not None,
         unresolved_count=len(report.unresolved),
         duration_seconds=round(duration_seconds, 2),
         spend_usd=round(budget.spent_usd(), 4),
@@ -468,9 +470,12 @@ def _raise_brief_budgets(state: ResearchState, args: argparse.Namespace) -> bool
 
 
 def _requeue_unresolved(state: ResearchState, console: Console) -> None:
-    """Put skipped sub-questions back on the queue, as far as the breadth budget has room."""
+    """Put skipped sub-questions back on the queue, as far as the breadth budget has room.
+
+    Rewordings of other questions go last, so they are only paid for when there is room to spare.
+    """
     remaining_slots = max(0, state.brief.breadth_budget - len(state.findings))
-    requeued = state.unresolved_subquestions[:remaining_slots]
+    requeued = unresolved_by_priority(state)[:remaining_slots]
     if not requeued:
         return
     existing = list(state.open_subquestions)

@@ -121,3 +121,57 @@ def test_web_fetch_guard_blocks_a_malformed_url_instead_of_raising() -> None:
 
     guard = _make_web_fetch_guard(mcp_tool_names=(), has_mcp=False)
     assert guard(ToolCallInfo(name="web_fetch", args={"url": "http://[bad"}, tool_call_id="1")).action == "block"
+
+
+def _searching_worker(max_requests: int, *, obeys: bool = True):
+    """Run a worker whose model always wants another search. Returns `(result or error, tool choices)`."""
+    import asyncio
+
+    from pydantic_ai.messages import ModelResponse, ToolCallPart
+    from pydantic_ai.models.function import FunctionModel
+    from pydantic_ai.settings import ToolOrOutput
+    from pydantic_ai.toolsets import FunctionToolset
+
+    config = load_config()
+    config.budgets.worker_request_limit = max_requests
+    toolset = FunctionToolset()
+
+    @toolset.tool_plain
+    def search_items(query: str) -> str:
+        return f"results for {query}"
+
+    seen: list[object] = []
+
+    def respond(messages, info):
+        choice = (info.model_settings or {}).get("tool_choice")
+        seen.append(choice)
+        if obeys and choice == ToolOrOutput(function_tools=[]):
+            answer = {"subquestion": "q", "answer": "partial", "confidence": "low", "sources": []}
+            return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, answer)])
+        return ModelResponse(parts=[ToolCallPart("search_items", {"query": f"q{len(seen)}"})])
+
+    agent = build_worker_agent(config, [toolset], mcp_tool_names=["search_items"])
+
+    async def go():
+        with agent.override(model=FunctionModel(respond)):
+            return await agent.run("go")
+
+    try:
+        return asyncio.run(go()), seen
+    except Exception as exc:  # noqa: BLE001 — the caller asserts on it
+        return exc, seen
+
+
+def test_a_worker_at_its_request_cap_answers_with_what_it_has() -> None:
+    """Workers share one request pool; one that keeps searching could drain it for all."""
+    result, seen = _searching_worker(5)
+    assert result.output.answer == "partial", "work already paid for must not be thrown away"
+    assert len(seen) == 5
+
+
+def test_a_worker_that_ignores_the_cap_is_stopped() -> None:
+    from deep_research.agents import WorkerRequestLimitExceeded
+
+    error, seen = _searching_worker(5, obeys=False)
+    assert isinstance(error, WorkerRequestLimitExceeded)
+    assert len(seen) <= 5 + 2

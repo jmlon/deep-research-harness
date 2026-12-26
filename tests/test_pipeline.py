@@ -501,3 +501,102 @@ def test_a_failed_mid_round_checkpoint_does_not_stop_the_other_workers(
     st, _, _ = run_pipeline(brief())
     assert failures["n"] == 1
     assert set(st.findings) == {"a", "b"}
+
+
+# --- running out of research budget mid-run -----------------------------------------------
+
+def _run_with_requests_left(config, brief: BriefFactory, tmp_path: Path, left: int, *, worker, gap, questions):
+    """Run the pipeline with `left` research requests remaining; returns (state, report, output)."""
+    import asyncio
+    import io
+
+    from rich.console import Console
+
+    from deep_research import agents
+    from deep_research.research import run_research_pipeline
+
+    budget = RunBudget.from_config(config)
+    budget.usage.requests = config.budgets.request_limit - left
+    state = ResearchState(brief=brief(subquestions=questions), open_subquestions=list(questions))
+    w, g = agents.build_worker_agent(config), agents.build_gap_check_agent(config)
+    s, c = agents.build_synthesis_agent(config), agents.build_critic_agent(config)
+    out = io.StringIO()
+    with (
+        w.override(model=worker), g.override(model=gap),
+        s.override(model=synthesis_model()), c.override(model=critic_model()),
+    ):
+        report = asyncio.run(
+            run_research_pipeline(
+                w, g, s, c, state, tmp_path / "s.json", config, Console(file=out, width=300), budget
+            )
+        )
+    return state, report, budget, out.getvalue()
+
+
+def test_running_out_mid_round_is_reported_once_and_names_the_setting(
+    config, brief: BriefFactory, tmp_path: Path
+) -> None:
+    """A real run printed one "Budget reached" per question and never said which budget."""
+    config.budgets.worker_concurrency = 1
+    config.budgets.request_limit = 1000
+    worker = worker_model()
+    questions = ["a", "b", "c", "d"]
+    state, report, budget, out = _run_with_requests_left(
+        config, brief, tmp_path, 1, worker=worker, gap=failing_worker_model(), questions=questions
+    )
+
+    assert list(state.findings) == ["a"]
+    assert out.count("Research budget reached") == 1
+    assert "budgets.request_limit = 1,000" in out and "3 sub-question(s)" in out
+    assert "Gap check failed" not in out, "a gap check can't lead anywhere once research is over"
+    assert budget.exhausted_knob == "request_limit"
+    assert all(unresolved_mentioning(report, f": {q}") for q in ["b", "c", "d"])
+
+
+def test_a_gap_check_that_uses_the_last_request_does_not_start_a_barrage(
+    config, brief: BriefFactory, tmp_path: Path
+) -> None:
+    """If the gap check only just fits, every follow-up worker is refused at once."""
+    state, report, _, out = _run_with_requests_left(
+        config, brief, tmp_path, 3, worker=worker_model(),
+        gap=gap_check_model("f1", "f2", "f3"), questions=["a", "b"],
+    )
+    assert list(state.findings) == ["a", "b"]
+    assert out.count("Research budget reached") == 1 and "3 sub-question(s)" in out
+    assert all(unresolved_mentioning(report, q) for q in ["f1", "f2", "f3"])
+
+
+def test_a_critic_cannot_start_research_the_budget_has_already_refused(
+    config, brief: BriefFactory, tmp_path: Path
+) -> None:
+    """The observed failure: the critic has its own allowance, so it could still ask for follow-ups
+    after research had run out, and every one of those workers was refused at once."""
+    import asyncio
+    import io
+
+    from rich.console import Console
+
+    from deep_research import agents
+    from deep_research.research import run_research_pipeline
+
+    config.budgets.total_tokens_limit = 1_500_000
+    budget = RunBudget.from_config(config)
+    budget.usage.input_tokens = config.budgets.total_tokens_limit + 1
+    state = ResearchState(brief=brief(), open_subquestions=["a", "b"])
+    w, g = agents.build_worker_agent(config), agents.build_gap_check_agent(config)
+    s, c = agents.build_synthesis_agent(config), agents.build_critic_agent(config)
+    out = io.StringIO()
+    with (
+        w.override(model=worker_model()), g.override(model=gap_check_model()),
+        s.override(model=synthesis_model()), c.override(model=rejecting_critic_model()),
+    ):
+        report = asyncio.run(
+            run_research_pipeline(
+                w, g, s, c, state, tmp_path / "s.json", config, Console(file=out, width=300), budget
+            )
+        )
+    text = out.getvalue()
+    assert state.round == 0, "a round that cannot succeed must not be started"
+    assert text.count("Research budget reached") == 1
+    assert "budgets.total_tokens_limit = 1,500,000" in text
+    assert unresolved_mentioning(report, "follow-up-1")

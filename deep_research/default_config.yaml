@@ -195,25 +195,26 @@ budgets:
   worker_concurrency: 4  # max sub-questions researched in parallel
   # Ceiling on RESEARCH for the whole run, in USD — every worker and gap-check accumulates
   # against this one budget, and research stops when it's spent.
-  spend_limit_usd: 5.0
+  spend_limit_usd: 3.0
   # Same, in tokens: the ceiling that applies when Pydantic AI has no pricing data for your
   # model and the USD limit therefore can't be enforced. Sized from measured runs: a worker
   # that fetches a few pages costs roughly 100k tokens, so a default breadth of 8 needs
   # headroom well past that. Both ceilings are soft, not hard — a run can overshoot by roughly
   # worker_concurrency; see the note in research.py's RunBudget.
   total_tokens_limit: 1500000
-  # Ceiling on the NUMBER of model requests research may make. This is usually the ceiling that
-  # actually stops a run, because one sub-question is not one request: the worker takes several
-  # turns and delegates to a researcher that takes several more. Budget roughly:
+  # Ceiling on the NUMBER of model requests research may make. One sub-question is not one
+  # request: a worker makes one per search, per fetch, and per slice it reads of a long text
+  # result. Budget:
   #
   #   requests ≈ 1 (scoping)
-  #            + breadth_budget × ~8 (worker turns + its researcher's turns)
+  #            + breadth_budget × worker_request_limit (doubled if every worker needs its retry)
   #            + (depth_budget + 1) (gap checks)
   #
-  # So the default breadth of 8 needs ~70 with no headroom; 300 leaves room for pages that need
-  # several fetches, while still bounding a runaway loop. Raise it if a run stops with
-  # "would exceed the request_limit" while tokens and USD are still unspent.
+  # If this runs out, the run says so by name and the remaining sub-questions are skipped.
   request_limit: 300
+  # Ceiling on ONE worker's share of it, so a few long-running workers can't starve the rest. On
+  # its last request a worker must answer with what it has. Raise it if answers come back thin.
+  worker_request_limit: 60
 
   # Guaranteed allowance for writing and critiquing the report, granted ON TOP of whatever
   # research actually cost — not carved out of the ceilings above. This is what stops a run

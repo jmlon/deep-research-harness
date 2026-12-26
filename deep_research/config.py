@@ -216,7 +216,7 @@ class BudgetsConfig(StrictModel):
     breadth_budget: int = Field(default=8, ge=1)
     depth_budget: int = Field(default=2, ge=0)
     worker_concurrency: int = Field(default=4, ge=1)
-    spend_limit_usd: float = Field(default=5.0, gt=0)
+    spend_limit_usd: float = Field(default=3.0, gt=0)
     total_tokens_limit: int = Field(default=1_500_000, gt=0)
 
     request_limit: int = Field(
@@ -226,6 +226,13 @@ class BudgetsConfig(StrictModel):
         "shares one accumulator, so this bounds the whole research phase, not each call. Left "
         "unset, Pydantic AI applies its own default of 50 - far below what one round of workers "
         "needs, which made it the first ceiling a real run hit even with tokens and USD to spare.",
+    )
+    worker_request_limit: int = Field(
+        default=60,
+        ge=2,
+        description="Max model requests for ONE worker attempt. On the last one the worker must "
+        "answer with what it has. Workers share `request_limit`, so without this a few that keep "
+        "searching could spend it all and the other sub-questions would never be researched.",
     )
     report_request_allowance: int = Field(
         default=30,

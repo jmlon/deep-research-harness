@@ -348,3 +348,23 @@ def test_mixed_priced_and_unpriced_models_both_accumulate_and_enforce() -> None:
     assert budget.spent_usd() == pytest.approx(1.10)
     with pytest.raises(UsageLimitExceeded, match="budgets.spend_limit_usd"):
         budget.enforce_configured_spend(report=False)
+
+
+@pytest.mark.parametrize(
+    ("message", "research", "report"),
+    [
+        ("The next request would exceed the request_limit of 300", "request_limit", "report_request_allowance"),
+        ("Exceeded the total_tokens_limit of 9 (total_tokens=10)", "total_tokens_limit", "report_token_allowance"),
+        ("Exceeded the `cost_limit` of 5 (`usage.cost`=6)", "spend_limit_usd", "report_spend_allowance_usd"),
+        ("Estimated cost $6 reached the budgets.spend_limit_usd of $5", "spend_limit_usd", "report_spend_allowance_usd"),
+    ],
+)
+def test_the_exhausted_setting_is_named(message: str, research: str, report: str) -> None:
+    """Naming the wrong knob sends you tuning a number that was never the constraint."""
+    from pydantic_ai.exceptions import UsageLimitExceeded
+
+    from deep_research.research import _exhausted_knob
+
+    exc = UsageLimitExceeded(message)
+    assert _exhausted_knob(exc) == research
+    assert _exhausted_knob(exc, report=True) == report

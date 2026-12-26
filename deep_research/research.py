@@ -14,8 +14,9 @@ per PRD §10: "bounded by depth_budget so critique can't loop forever."
 from __future__ import annotations
 
 import asyncio
+import re
 import warnings
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from decimal import Decimal
 from pathlib import Path
@@ -23,12 +24,14 @@ from typing import Any
 
 from pydantic_ai import Agent
 from pydantic_ai.exceptions import UsageLimitExceeded
-from pydantic_ai.messages import ModelResponse
+from pydantic_ai.messages import ModelMessage, ModelResponse
 from pydantic_ai.usage import CostNotFoundWarning, RunUsage, UsageLimits
 from rich.console import Console
 from rich.markup import escape as rich_escape
 
 from deep_research.agents import (
+    WORKER_UNSOURCED_PROMPT,
+    WorkerRequestLimitExceeded,
     render_critique_prompt,
     render_gap_check_prompt,
     render_synthesis_prompt,
@@ -45,7 +48,13 @@ from deep_research.models import (
     SubFinding,
 )
 from deep_research.tracing import span
-from deep_research.verify import fetched_urls, mcp_evidence, verify_finding, verify_report
+from deep_research.verify import (
+    fetched_urls,
+    lost_all_sources,
+    mcp_evidence,
+    verify_finding,
+    verify_report,
+)
 
 WORKER_ATTEMPTS = 2
 """One retry for a failed worker, per PRD §8 ("retry once, then mark that sub-question
@@ -89,17 +98,22 @@ NO_TOOL_SOURCES = ToolSources()
 """The web-only default: no MCP servers configured, so no MCP citation can verify (see `verify.py`)."""
 
 
-def _report_allowance_knob(exc: UsageLimitExceeded) -> str:
-    """Which `budgets.report_*` setting the write-up actually exhausted.
+def _exhausted_knob(exc: UsageLimitExceeded, *, report: bool = False) -> str:
+    """Which `budgets.*` setting actually ran out, for research or for the write-up.
 
     Pydantic AI reports which limit was hit only in the message text, so that is what we read.
+    `enforce_configured_spend` raises its own message, which names the setting itself.
     """
     message = str(exc)
     if "request_limit" in message:
-        return "report_request_allowance"
-    if "cost_limit" in message:
-        return "report_spend_allowance_usd"
-    return "report_token_allowance"
+        return "report_request_allowance" if report else "request_limit"
+    if "cost_limit" in message or "_usd" in message:
+        return "report_spend_allowance_usd" if report else "spend_limit_usd"
+    return "report_token_allowance" if report else "total_tokens_limit"
+
+
+def _describe_knob(knob: str, config: AppConfig) -> str:
+    return f"budgets.{knob} = {getattr(config.budgets, knob):,}"
 
 
 @dataclass
@@ -151,6 +165,9 @@ class RunBudget:
     report_spend_allowance_usd: Decimal = Decimal(0)
     report_request_allowance: int = 0
     prices: dict[str, ModelPrice] = field(default_factory=dict)
+    exhausted_knob: str | None = None
+    """The `budgets.*` research setting that ran out, once one has. Usage only grows, so from then
+    on no research call in this run can succeed, and the pipeline stops attempting any."""
 
     _report_baseline_tokens: int = field(default=0, repr=False)
     _report_baseline_usd: Decimal = field(default=Decimal(0), repr=False)
@@ -169,8 +186,8 @@ class RunBudget:
                 total_tokens_limit=budgets.total_tokens_limit,
                 # Explicit, because Pydantic AI defaults this to 50. Since the whole run shares
                 # one accumulator, that default is a run-wide cap and it binds long before the
-                # token ceiling: one worker costs several requests (its own turns plus the
-                # researcher it delegates to), so a single round of workers can exhaust it.
+                # token ceiling: one worker costs dozens of requests, so a single round of
+                # workers can exhaust it.
                 request_limit=budgets.request_limit,
             ),
             report_token_allowance=budgets.report_token_allowance,
@@ -304,13 +321,14 @@ async def _run_metered(
     model: str,
     limits: UsageLimits,
     report: bool = False,
+    message_history: Sequence[ModelMessage] = (),
 ) -> Any:
     """Run an agent, billing each `ModelResponse` independently to avoid concurrent overcounting.
 
     Remaining unbilled responses are charged in `finally` without enforcing the configured-price
     ceiling so a stop never masks the real exception that ended the call.
     """
-    seen_messages = 0
+    seen_messages = len(message_history)  # those were billed by the run that made them
 
     def _bill_new(messages: Sequence[Any]) -> None:
         nonlocal seen_messages
@@ -321,7 +339,9 @@ async def _run_metered(
                 budget.charge_response(model, msg.usage)
         seen_messages = len(messages)
 
-    async with agent.iter(prompt, usage=budget.usage, usage_limits=limits) as agent_run:
+    async with agent.iter(
+        prompt, message_history=list(message_history) or None, usage=budget.usage, usage_limits=limits
+    ) as agent_run:
         try:
             async for _node in agent_run:
                 _bill_new(agent_run.all_messages())
@@ -346,6 +366,62 @@ def _count_citations(finding: SubFinding, dropped: list[Source], sources: ToolSo
         stats = sources.stats_for(source.server) if source.kind == "mcp" else None
         if stats is not None:
             stats.citations_dropped += 1
+
+
+def _verified(
+    result: Any, sources: ToolSources
+) -> tuple[SubFinding, list[Source]]:
+    """Check a worker's answer against its own message history. Returns `(finding, dropped)`."""
+    messages = result.all_messages()
+    finding = verify_finding(
+        result.output,
+        fetched_urls(messages, exclude_tools=sources.tool_to_server.keys()),
+        mcp_evidence(messages, sources.tool_to_server),
+    )
+    kept = {(s.kind, s.server, s.identifier) for s in finding.sources}
+    return finding, [s for s in result.output.sources if (s.kind, s.server, s.identifier) not in kept]
+
+
+async def _ask_for_sources(
+    worker_agent: Agent[None, SubFinding],
+    subquestion: str,
+    unsourced: Any,
+    dropped: list[Source],
+    config: AppConfig,
+    budget: RunBudget,
+    console: Console,
+    sources: ToolSources,
+) -> tuple[SubFinding, list[Source]] | None:
+    """Give a worker that retrieved none of its sources one chance to do so.
+
+    Continues the same conversation, so what it already found is not paid for twice. In a real run
+    two of six workers answered from search results alone, and one of those answers was wrong.
+    Returns `None` if there is still no verified source; the caller then keeps the first answer.
+    """
+    console.print(
+        f"[dim]No cited source was actually retrieved for '{rich_escape(subquestion)}' "
+        "— asking the worker to fetch them...[/]"
+    )
+    prompt = WORKER_UNSOURCED_PROMPT.format(
+        sources="\n".join(f"- {label}" for label in dict.fromkeys(s.label() for s in dropped))
+    )
+    try:
+        result = await _run_metered(
+            worker_agent,
+            prompt,
+            budget=budget,
+            model=config.model.researcher,
+            limits=budget.research_limits,
+            message_history=unsourced.all_messages(),
+        )
+    except UsageLimitExceeded as exc:
+        budget.exhausted_knob = budget.exhausted_knob or _exhausted_knob(exc)
+        return None
+    except Exception as exc:  # noqa: BLE001 — the first answer still stands, marked as unsourced
+        console.print(f"[dim]That failed ({rich_escape(str(exc))}); keeping the unsourced answer.[/]")
+        return None
+    finding, still_dropped = _verified(result, sources)
+    return (finding, still_dropped) if finding.sources else None
 
 
 async def _research_one(
@@ -375,15 +451,12 @@ async def _research_one(
                     model=config.model.researcher,
                     limits=budget.research_limits,
                 )
-                messages = result.all_messages()
-                claimed = result.output.sources
-                finding = verify_finding(
-                    result.output,
-                    fetched_urls(messages, exclude_tools=sources.tool_to_server.keys()),
-                    mcp_evidence(messages, sources.tool_to_server),
-                )
-                kept = {(s.kind, s.server, s.identifier) for s in finding.sources}
-                dropped = [s for s in claimed if (s.kind, s.server, s.identifier) not in kept]
+                finding, dropped = _verified(result, sources)
+                asked_for_sources = lost_all_sources(finding)
+                if asked_for_sources:
+                    finding, dropped = await _ask_for_sources(
+                        worker_agent, subquestion, result, dropped, config, budget, console, sources
+                    ) or (finding, dropped)
                 _count_citations(finding, dropped, sources)
                 sp.set_attributes(
                     {
@@ -392,14 +465,23 @@ async def _research_one(
                         "sources_dropped": len(dropped),
                         "mcp_sources_kept": sum(1 for s in finding.sources if s.kind == "mcp"),
                         "attempts": attempt,
+                        "asked_for_sources": asked_for_sources,
                     }
                 )
                 return finding
             except UsageLimitExceeded as exc:
                 # The run's budget is spent; a retry would fail identically and every sibling
-                # worker is about to hit the same wall. Give up on this one immediately.
+                # worker is about to hit the same wall. Give up on this one immediately;
+                # `research_round` reports it once for all of them.
+                budget.exhausted_knob = budget.exhausted_knob or _exhausted_knob(exc)
                 sp.set_attributes({"error": str(exc), "attempts": attempt, "budget_exhausted": True})
-                console.print(f"[yellow]Budget reached while researching:[/] {rich_escape(subquestion)}")
+                return None
+            except WorkerRequestLimitExceeded as exc:
+                # It had its full allowance and would spend another on a retry.
+                sp.set_attributes({"error": str(exc), "attempts": attempt})
+                console.print(
+                    f"[yellow]Worker gave up on:[/] {rich_escape(subquestion)} [dim]({rich_escape(str(exc))})[/]"
+                )
                 return None
             except Exception as exc:  # noqa: BLE001 — contained on purpose, see the docstring
                 if attempt < WORKER_ATTEMPTS:
@@ -431,13 +513,19 @@ async def research_round(
 
     Each finding is moved from the queue into `state.findings` and checkpointed as soon as its
     worker finishes, so an interrupted round loses only the workers still running. A failed
-    sub-question stays queued until the round ends, so a resume after an interruption retries it.
+    sub-question stays queued until the round ends, so a resume after an interruption retries it,
+    and is then recorded as unresolved.
+
+    Once a worker finds the research budget spent, those still waiting are not started.
     """
     before = dict(state.findings)
+    failed_before_limit: set[str] = set()
     semaphore = asyncio.Semaphore(max(1, config.budgets.worker_concurrency))
 
     async def bounded(subquestion: str) -> tuple[str, SubFinding | None]:
         async with semaphore:
+            if budget.exhausted_knob is not None:
+                return subquestion, None
             finding = await _research_one(
                 worker_agent, subquestion, state, config, budget, console, sources
             )
@@ -451,6 +539,8 @@ async def research_round(
                 # Raising here would cancel every other worker in the round. The caller saves
                 # again when the round ends, and a persistent problem surfaces there.
                 console.print(f"[yellow]Could not checkpoint a finding:[/] {rich_escape(str(exc))}")
+        elif budget.exhausted_knob is None:
+            failed_before_limit.add(subquestion)  # already reported, and not the budget's doing
         return subquestion, finding
 
     with span(config, "research round {round}", round=state.round, subquestion_count=len(subquestions)):
@@ -460,6 +550,17 @@ async def research_round(
     # Workers finish in any order; report them in the order they were asked.
     state.findings = {**before, **findings}
     failed = [q for q, f in results if f is None]
+    for question in failed:
+        gave_up = question in failed_before_limit or budget.exhausted_knob is None
+        _record_unresolved(state, [question], "the worker failed" if gave_up else _stop_reason(state, budget))
+    if budget.exhausted_knob is not None:
+        cut_off = sum(1 for q in failed if q not in failed_before_limit)
+        console.print(
+            f"[yellow]Research budget reached[/] ({_describe_knob(budget.exhausted_knob, config)}): "
+            f"{cut_off} sub-question(s) not researched. No more research will be attempted in this run.\n"
+            f"[dim]To research them, raise budgets.{budget.exhausted_knob} and resume with "
+            "--spend-limit-usd once this run finishes.[/]"
+        )
     return findings, failed
 
 
@@ -560,8 +661,10 @@ async def _gap_check_or_skip(
     try:
         return await run_gap_check(gap_check_agent, state, config, budget)
     except UsageLimitExceeded as exc:
+        budget.exhausted_knob = budget.exhausted_knob or _exhausted_knob(exc)
         console.print(
-            f"[yellow]Budget reached before the gap check could run:[/] {rich_escape(str(exc))}"
+            "[yellow]Research budget reached before the gap check could finish[/] "
+            f"({_describe_knob(budget.exhausted_knob, config)})."
         )
     except Exception as exc:  # noqa: BLE001 — contained on purpose, see the docstring
         console.print(f"[yellow]Gap check failed — continuing without it:[/] {rich_escape(str(exc))}")
@@ -613,7 +716,75 @@ def budget_exhausted(state: ResearchState) -> bool:
     return state.round >= state.brief.depth_budget or len(state.findings) >= state.brief.breadth_budget
 
 
-def _record_unresolved(state: ResearchState, subquestions: list[str]) -> None:
+def _breadth_reason(state: ResearchState) -> str:
+    return f"breadth limit of {state.brief.breadth_budget} sub-questions reached"
+
+
+def _stop_reason(state: ResearchState, budget: RunBudget) -> str:
+    """Which limit is preventing any more research, in the terms the operator would change."""
+    if budget.exhausted_knob is not None:
+        return f"research budget reached: budgets.{budget.exhausted_knob}"
+    if len(state.findings) >= state.brief.breadth_budget:
+        return _breadth_reason(state)
+    return f"depth limit of {state.brief.depth_budget} follow-up rounds reached"
+
+
+_FILLER_WORDS = frozenset(
+    ["about", "an", "and", "any", "are", "as", "at", "be", "been", "between", "by", "can", "could", "did", "do", "does", "each", "eg", "for", "from", "had", "has", "have", "how", "ie", "if", "in", "include", "including", "into", "is", "it", "its", "may", "must", "of", "on", "or", "per", "should", "than", "that", "the", "their", "then", "there", "these", "this", "those", "to", "use", "used", "using", "versus", "vs", "was", "were", "what", "when", "where", "which", "who", "why", "will", "with", "without", "would"]
+)
+
+
+def _key_words(question: str) -> set[str]:
+    """The words that carry a question's topic, cut to a stem so "asserted" matches "assertion"."""
+    words = re.findall(r"[^\W_]+", question.lower())
+    return {word[:6] for word in words if len(word) > 1 and word not in _FILLER_WORDS}
+
+
+def is_rewording(question: str, others: Iterable[str]) -> bool:
+    """Whether `question` looks like one of `others` in different words.
+
+    Compares shared key words against the shorter question. In a real run's 14 questions, true
+    rewordings shared 74-91% and every other pair at most 38%. It is still a guess ("... in France"
+    and "... in Germany" look alike), so use it to order or label questions, never to discard one.
+    """
+    words = _key_words(question)
+    for other in others:
+        other_words = _key_words(other)
+        shorter = min(len(words), len(other_words))
+        if shorter >= 5 and len(words & other_words) >= 0.6 * shorter:
+            return True
+    return False
+
+
+def _supported_questions(state: ResearchState) -> list[str]:
+    """Answered questions whose answer kept a source; a rewording of any other is worth asking."""
+    return [q for q, finding in state.findings.items() if not lost_all_sources(finding)]
+
+
+def unresolved_by_priority(state: ResearchState) -> list[str]:
+    """The unresolved sub-questions, rewordings last, so they don't take slots from new questions.
+
+    The brief's own sub-questions always go first: they were planned to be distinct.
+    """
+    planned = [q for q in state.unresolved_subquestions if q in state.brief.subquestions]
+    fresh, rewordings = list(planned), []
+    for question in state.unresolved_subquestions:
+        if question not in planned:
+            repeated = is_rewording(question, [*_supported_questions(state), *fresh])
+            (rewordings if repeated else fresh).append(question)
+    return fresh + rewordings
+
+
+def _unresolved_line(state: ResearchState, question: str) -> str:
+    """How the report lists a sub-question that was never researched, and why."""
+    notes = [state.unresolved_reasons.get(question, "")]
+    if question not in state.brief.subquestions and is_rewording(question, _supported_questions(state)):
+        notes.append("similar to a question answered above")
+    detail = "; ".join(filter(None, notes))
+    return f"Not researched ({detail}): {question}" if detail else f"Not researched: {question}"
+
+
+def _record_unresolved(state: ResearchState, subquestions: list[str], reason: str) -> None:
     """Remember sub-questions a budget cut off, so the report can admit to them.
 
     Called at every point where the pipeline drops planned work: the breadth-truncated tail of
@@ -622,8 +793,11 @@ def _record_unresolved(state: ResearchState, subquestions: list[str]) -> None:
     synthesis time nothing distinguishes "covered everything" from "ran out of budget".
     """
     for question in subquestions:
-        if question not in state.unresolved_subquestions and question not in state.findings:
+        if question in state.findings:
+            continue
+        if question not in state.unresolved_subquestions:
             state.unresolved_subquestions.append(question)
+        state.unresolved_reasons[question] = reason
 
 
 def _clear_resolved(state: ResearchState) -> None:
@@ -634,13 +808,16 @@ def _clear_resolved(state: ResearchState) -> None:
     would be reported as both a finding and a gap.
     """
     state.unresolved_subquestions = [q for q in state.unresolved_subquestions if q not in state.findings]
+    state.unresolved_reasons = {
+        q: reason for q, reason in state.unresolved_reasons.items() if q in state.unresolved_subquestions
+    }
 
 
 def _fit_follow_ups(state: ResearchState, proposed: list[str]) -> list[str]:
     """The follow-ups that fit in the remaining breadth budget; the rest are recorded as unresolved."""
     candidates = [q for q in proposed if q not in state.findings]
     remaining_slots = max(0, state.brief.breadth_budget - len(state.findings))
-    _record_unresolved(state, candidates[remaining_slots:])
+    _record_unresolved(state, candidates[remaining_slots:], _breadth_reason(state))
     return candidates[:remaining_slots]
 
 
@@ -735,21 +912,18 @@ async def _run_research_pipeline_inner(
         skipped = state.open_subquestions[remaining_slots:]
         if skipped:
             console.print(f"[dim]Breadth budget reached — skipping {len(skipped)} sub-question(s) this round.[/]")
-            _record_unresolved(state, skipped)
+            _record_unresolved(state, skipped, _breadth_reason(state))
 
         console.print(f"[bold]Round {state.round}[/]: researching {len(batch)} sub-question(s)...")
         state.status = "researching"
         state.save(state_path)
 
-        _, failed = await research_round(
-            worker_agent, batch, state, state_path, config, budget, console, sources
-        )
-        _record_unresolved(state, failed)
+        await research_round(worker_agent, batch, state, state_path, config, budget, console, sources)
         _clear_resolved(state)
         state.open_subquestions = []
         state.save(state_path)
 
-        if budget_exhausted(state):
+        if budget_exhausted(state) or budget.exhausted_knob is not None:
             break
 
         console.print("[dim]Checking for gaps...[/]")
@@ -781,7 +955,7 @@ async def _run_research_pipeline_inner(
         # sizing problem, not research having eaten the budget. Say which knob to turn.
         # Name the allowance that actually ran out. Pointing at the token knob when the run hit
         # the request ceiling sends you tuning a number that was never the constraint.
-        knob = _report_allowance_knob(exc)
+        knob = _exhausted_knob(exc, report=True)
         console.print(
             f"[red]The report allowance was not enough to write the report:[/] {rich_escape(str(exc))}\n"
             f"[dim]Raise budgets.{knob} in config.yaml, then resume — findings are checkpointed "
@@ -810,19 +984,19 @@ async def _run_research_pipeline_inner(
             f"[yellow]Critic found issues:[/] {rich_escape('; '.join(verdict.issues))}"
         )
 
-        follow_ups = _fit_follow_ups(state, verdict.follow_up_subquestions) if not budget_exhausted(state) else []
+        can_research = not budget_exhausted(state) and budget.exhausted_knob is None
+        follow_ups = _fit_follow_ups(state, verdict.follow_up_subquestions) if can_research else []
         if follow_ups:
             state.round += 1
             state.status = "researching"
             state.open_subquestions = follow_ups
             state.save(state_path)
 
-            findings, failed = await research_round(
+            findings, _ = await research_round(
                 worker_agent, follow_ups, state, state_path, config, budget, console, sources
             )
             if findings:
                 unsynthesized_findings = True
-            _record_unresolved(state, failed)
             _clear_resolved(state)
             state.open_subquestions = []
             state.save(state_path)
@@ -831,10 +1005,10 @@ async def _run_research_pipeline_inner(
             # Nothing to research — the issues are with the writing, or the budget can't afford
             # more research. Either way a rewrite against the critic's issues is still cheap
             # (report allowance, not research budget) and is the only remedy that can help.
-            if budget_exhausted(state):
+            if not can_research:
                 # Record what the critic wanted researched and couldn't be, so the report names
                 # the specific gap rather than only the complaint about it.
-                _record_unresolved(state, verdict.follow_up_subquestions)
+                _record_unresolved(state, verdict.follow_up_subquestions, _stop_reason(state, budget))
             revisions_left -= 1
             state.save(state_path)
             console.print("[bold]Revising the report against the critic's issues...[/]")
@@ -843,7 +1017,8 @@ async def _run_research_pipeline_inner(
                 f"[dim]Critic still unsatisfied after {MAX_REPORT_REVISIONS} revision(s) — "
                 f"shipping with its issues noted.[/]"
             )
-            _record_unresolved(state, verdict.follow_up_subquestions)
+            if not can_research:
+                _record_unresolved(state, verdict.follow_up_subquestions, _stop_reason(state, budget))
             state.save(state_path)
             break
 
@@ -897,7 +1072,10 @@ async def _run_research_pipeline_inner(
     # detect and skip duplicates by substring was worse than useless — a one-word sub-question
     # like "b" matches the "b" in "budget" and gets silently dropped from the report.
     for question in state.unresolved_subquestions:
-        _add(f"Not researched (budget exhausted): {question}")
+        _add(_unresolved_line(state, question))
+    for question, finding in state.findings.items():
+        if lost_all_sources(finding):
+            _add(f"Answered without a verified source, so treat the answer as unconfirmed: {question}")
     for note in (*run_notes, *dropped_report_notes):
         _add(note)
     if not verdict.passed:

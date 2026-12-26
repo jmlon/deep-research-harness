@@ -240,6 +240,14 @@ def source_retrieved(source: Source, fetched: set[str], evidence: Mapping[str, s
     return re.search(pattern, text) is not None
 
 
+_DROPPED_NOTE = "Dropped unverified source(s) not confirmed retrieved this run: "
+
+
+def lost_all_sources(finding: SubFinding) -> bool:
+    """Whether `verify_finding` dropped every source this finding claimed, leaving it unsupported."""
+    return not finding.sources and any(note.startswith(_DROPPED_NOTE) for note in finding.contradictions)
+
+
 def verify_finding(
     finding: SubFinding,
     fetched: set[str],
@@ -262,7 +270,7 @@ def verify_finding(
         return finding
 
     kept = [s for s in finding.sources if source_retrieved(s, fetched, evidence)]
-    note = "Dropped unverified source(s) not confirmed retrieved this run: " + ", ".join(s.label() for s in dropped)
+    note = _DROPPED_NOTE + ", ".join(s.label() for s in dropped)
     updates: dict[str, Any] = {"sources": kept, "contradictions": [*finding.contradictions, note]}
     if not kept:
         updates["confidence"] = "low"

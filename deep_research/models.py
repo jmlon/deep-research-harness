@@ -215,6 +215,11 @@ class ResearchState(BaseModel):
         "`unresolved` section is built from, so budget-truncated work is reported rather than "
         "silently forgotten.",
     )
+    unresolved_reasons: dict[str, str] = Field(
+        default_factory=dict,
+        description="Why each of `unresolved_subquestions` was not researched, for the report. "
+        "Checkpoints written before this field existed have none.",
+    )
     round: int = 0
     status: Literal[
         "researching", "gap_checking", "synthesizing", "critiquing", "done", "failed"

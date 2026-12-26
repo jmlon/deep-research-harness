@@ -149,13 +149,17 @@ free-form revision. From there the pipeline runs with no further input needed:
 1. Each sub-question from the brief is researched **in parallel** (bounded by
    `budgets.worker_concurrency`), each producing its own source-attributed finding. Every cited
    source is checked against what the worker actually fetched that run — a source the model
-   only claims to have read, but never really did, is dropped and noted rather than trusted.
+   only claims to have read, but never really did, is dropped and noted rather than trusted. If
+   that leaves an answer with no source at all, the worker is asked once to fetch what it cited;
+   if it still can't, the report lists the answer under "Unresolved" as unconfirmed.
 2. A gap-check pass reviews the findings and proposes follow-up sub-questions for anything
    thin, contradictory, or uncovered — bounded by `budgets.depth_budget` (max follow-up rounds)
    and `budgets.breadth_budget` (max total sub-questions across every round). These are enforced
    in code, not left to model judgment. Any sub-question a budget cuts off — from the original
    brief, from a gap-check, or from the critic — is recorded and listed under "Unresolved" in the
-   final report, so a truncated run reads as truncated rather than as complete coverage.
+   final report with the limit that stopped it, so a truncated run reads as truncated rather than
+   as complete coverage. Resuming with a raised budget retries these, rewordings of questions
+   already asked last.
 3. Everything gathered is synthesized into a draft report.
 4. An independent critic — deliberately a separate agent/call, not the synthesis agent grading
    its own work — reviews the draft against the brief and findings: is every claim source-backed,
@@ -186,8 +190,8 @@ of questions that were dropped after the budget was exhausted.
 #### Budgets: where they live and how to size them
 
 All of them live under `budgets:` in **your project folder's `config.yaml`** (run
-`deep-research init` to get a copy you can edit). Every one is a ceiling on the **whole run**,
-not on each agent call: all agents accumulate into one counter, and research stops when any
+`deep-research init` to get a copy you can edit). Except for
+`worker_request_limit`, every one is a ceiling on the **whole run**, not on each agent call: all agents accumulate into one counter, and research stops when any
 ceiling is reached.
 
 | Setting | Default | Bounds | Raise it when |
@@ -195,24 +199,38 @@ ceiling is reached.
 | `breadth_budget` | 8 | Total sub-questions across all rounds | The report has too many "unresolved" entries |
 | `depth_budget` | 2 | Follow-up rounds after the initial pass | Gaps keep going unexamined |
 | `worker_concurrency` | 4 | Sub-questions researched in parallel | Runs are slow and your rate limits allow more |
-| `request_limit` | 300 | **Model requests for research** | A run stops with "would exceed the request_limit" |
+| `request_limit` | 300 | **Model requests for research** | A run stops with "Research budget reached (budgets.request_limit …)" |
+| `worker_request_limit` | 60 | Model requests for one worker attempt | Answers come back thin or low-confidence |
 | `total_tokens_limit` | 1,500,000 | Research tokens | Research stops early on an unpriced model |
-| `spend_limit_usd` | 5.0 | Research spend, for priced models | Research stops early and you want to spend more |
+| `spend_limit_usd` | 3.0 | Research spend, for priced models | Research stops early and you want to spend more |
 | `report_token_allowance` | 250,000 | Tokens for synthesis + critique | The report can't be written |
 | `report_spend_allowance_usd` | 1.0 | USD for synthesis + critique | Same, on a priced model |
 | `report_request_allowance` | 30 | Requests for synthesis + critique | Same, if it names the request limit |
 
-**`request_limit` is usually the one that bites**, because one sub-question is not one request:
-the worker takes several turns and delegates to a researcher that takes several more. Size it as
+**PDFs are converted to text when they are fetched**, and long ones are stored outside the
+conversation for the worker to search and read in slices. Attached whole, they would be sent again
+with every request: a real run over two ~190-page manuals used 2.9 million tokens in 18 requests
+that way. Tables keep their column layout, but figures are lost. A scanned PDF has no text to
+extract, so it is attached as is up to 20 pages and 5 MB, and refused beyond that. On Anthropic
+models the provider fetches pages itself, so none of this applies there.
+
+**`request_limit`** bounds the number of model calls. One sub-question is not one request: a worker
+makes one per search, per fetch, and per slice it reads of a long text result. Size it as
 
 ```
-requests ≈ 1 (scoping) + breadth_budget × ~8 + (depth_budget + 1) (gap checks)
+requests ≈ 1 (scoping) + breadth_budget × worker_request_limit + (depth_budget + 1) (gap checks)
 ```
 
-so the default breadth of 8 needs about 70 with no headroom at all. Left unset, Pydantic AI
-applies its own default of **50**, which is below what a single round of workers needs — that is
-what stopped a real run mid-research with tokens and USD barely touched, so it is now configured
+which is the worst case: about 480 at the defaults, more than the default `request_limit` of 300.
+Most workers finish well under their cap, so raise it only if a run stops on this limit.
+`worker_request_limit` keeps a few long-running workers from using up everyone's share: on its last
+request a worker has to answer with what it has. Left unset, Pydantic AI applies its own run-wide
+default of **50** requests, less than a single round of workers needs, so the limit is configured
 explicitly rather than inherited.
+
+When a research limit runs out, the run names the setting, skips the sub-questions it hasn't
+started, and goes straight to writing the report. See "Resuming an interrupted run" for picking
+those up afterwards.
 
 Writing the report is funded separately, by `report_token_allowance`,
 `report_spend_allowance_usd`, and `report_request_allowance`. Those are granted **on top of
@@ -600,6 +618,8 @@ deep_research/
                          # (in_memory/stdio/http), injects `tool_args` at the call boundary,
                          # probes every server before the run, and maps tools → server for
                          # citation attribution and per-server metrics
+  pdf.py                 # converts PDFs a worker fetches to text, so a long one is stored and read
+                         # in slices instead of being re-sent whole with every request
   tracing.py             # logfire span() helper (PRD §11) — a no-op when logging.logfire is off
   scoping.py             # phase 1: clarify/confirm loop over the CLI chat (PRD §6.1), plus the
                          # --auto no-human fallback (PRD §14 v3)
